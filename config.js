@@ -10,6 +10,6 @@
 //
 // imgBase is a prefix; the image URL is appended URL-encoded. Use "" to load images straight from Discord.
 window.DL_CONFIG = {
-  apiBase: "/api",
-  imgBase: "/img?u="
+  apiBase: "https://discord.com/api/v9",
+  imgBase: ""
 };
