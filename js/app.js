@@ -40,7 +40,7 @@
 
   var S = jget('dl_settings', {});
   (function () {
-    var d = { theme: 'dark', fontSize: 15, limit: 40, poll: 5, images: 'on', enterSends: !('ontouchstart' in window), apiBase: '', imgBase: '' };
+    var d = { theme: 'dark', fontSize: 15, limit: 40, poll: 5, images: 'on', emoji: 'native', enterSends: !('ontouchstart' in window), apiBase: '', imgBase: '' };
     for (var k in d) { if (!(k in S)) S[k] = d[k]; }
   })();
   function saveSettings() { sset('dl_settings', JSON.stringify(S)); }
@@ -52,10 +52,14 @@
   var auth = jget('dl_auth', null);   // { token, isBot }
   var me = null;
   var seen = jget('dl_seen', {});     // channelId -> last message id the user has viewed
-  var cache = { guilds: null, dms: null, channels: {}, roles: {} };
+  var cache = { guilds: null, dms: null, channels: {}, roles: {}, emojis: {} };
   var chat = null;
   var gen = 0;
   var retryFn = null;
+  var pingState = { list: [], loaded: false };
+  var chInfo = {};          // channel id -> {name, type, guild_id} for channels we only know from pings
+  var pingTimer = null;
+  var recent = jget('dl_recent', []);
   var pendingLoginMsg = '';
 
   /* ------------------------------------------------------------------ helpers */
@@ -137,6 +141,12 @@
     return url + (url.indexOf('?') > -1 ? '&' : '?') + 'width=' + d.w + '&height=' + d.h + fmt;
   }
 
+  function emojiBase() {
+    return S.emoji === 'image' ? (CFG.emojiBase || 'https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/') : '';
+  }
+  // A unicode emoji as text, or as an image when the device font can't be trusted.
+  function glyph(ch) { return S.emoji === 'image' ? MD.emojiImg(ch, emojiBase()) : esc(ch); }
+
   function toast(text) {
     var d = document.createElement('div');
     d.className = 'toast';
@@ -204,6 +214,7 @@
     var parts = String(location.hash || '').replace(/^#\/?/, '').split('/');
     stopChat();
     closeSheet();
+    clearTimeout(pingTimer);
     if (!auth) {
       if (parts[0] !== 'login') { location.hash = '#/login'; return; }
       return viewLogin();
@@ -223,8 +234,9 @@
     var okId = /^\d+$/;
     switch (parts[0]) {
       case 'settings': return viewSettings();
+      case 'pings': return viewPings();
       case 'c':
-        if ((parts[1] === '@me' || okId.test(parts[1] || '')) && okId.test(parts[2] || '')) return viewChat(parts[1], parts[2]);
+        if ((parts[1] === '@me' || okId.test(parts[1] || '')) && okId.test(parts[2] || '')) return viewChat(parts[1], parts[2], okId.test(parts[3] || '') ? parts[3] : null);
         break;
       case 'g':
         if (parts[1] === '@me' || okId.test(parts[1] || '')) return viewHome(parts[1]);
@@ -381,9 +393,10 @@
   function logout(msg) {
     stopChat();
     auth = null; me = null;
-    cache = { guilds: null, dms: null, channels: {}, roles: {} };
+    cache = { guilds: null, dms: null, channels: {}, roles: {}, emojis: {} };
     sdel('dl_auth');
     pendingLoginMsg = msg || '';
+    pingState = { list: [], loaded: false }; chInfo = {};
     if (location.hash === '#/login') route(); else location.hash = '#/login';
   }
 
@@ -399,6 +412,106 @@
   }
   function sortByPos(a, b) { return ((a.position || 0) - (b.position || 0)) || cmpId(a.id, b.id); }
 
+  /* ---- pings (mentions) ---- */
+
+  var PING_WINDOW = 86400000; // 24 hours
+
+  function pingsAvailable() { return !!(auth && !auth.isBot); }
+
+  // A ping is "unread" if it is recent and the user hasn't opened that channel since it arrived.
+  function pingUnread(m) {
+    if (parseTs(m.timestamp) < new Date().getTime() - PING_WINDOW) return false;
+    var s = seen[m.channel_id];
+    return !(s && cmpId(m.id, s) <= 0);
+  }
+
+  function channelMeta(cid) {
+    if (chInfo[cid]) return chInfo[cid];
+    var g, i, list;
+    for (g in cache.channels) {
+      list = cache.channels[g];
+      for (i = 0; i < list.length; i++) if (list[i].id === cid) return { id: cid, name: list[i].name, type: list[i].type, guild_id: g };
+    }
+    list = cache.dms || [];
+    for (i = 0; i < list.length; i++) if (list[i].id === cid) return { id: cid, name: dmName(list[i]), type: list[i].type, guild_id: null, dm: true };
+    return null;
+  }
+
+  // The "server" a ping belongs to: a guild id, '@me' for DMs, or null while still unknown.
+  function pingGuild(m) {
+    var meta = channelMeta(m.channel_id);
+    if (!meta) return m.guild_id || null;
+    if (meta.dm || meta.type === 1 || meta.type === 3) return '@me';
+    return meta.guild_id || m.guild_id || null;
+  }
+
+  function pingCounts() {
+    var r = { total: 0, byChannel: {}, byGuild: {} };
+    if (!pingsAvailable()) return r;
+    pingState.list.forEach(function (m) {
+      if (!pingUnread(m)) return;
+      r.total++;
+      r.byChannel[m.channel_id] = (r.byChannel[m.channel_id] || 0) + 1;
+      var g = pingGuild(m);
+      if (g) r.byGuild[g] = (r.byGuild[g] || 0) + 1;
+    });
+    return r;
+  }
+
+  function resolvePingChannels(cb) {
+    var todo = [], mark = {};
+    pingState.list.forEach(function (m) {
+      if (!channelMeta(m.channel_id) && !mark[m.channel_id]) { mark[m.channel_id] = 1; todo.push(m.channel_id); }
+    });
+    todo = todo.slice(0, 8);
+    if (!todo.length) { if (cb) cb(); return; }
+    var left = todo.length;
+    todo.forEach(function (cid) {
+      api('GET', '/channels/' + cid, null, function (err, d) {
+        chInfo[cid] = (!err && d)
+          ? { id: d.id, name: d.name || (d.recipients ? (d.recipients || []).map(userName).join(', ') : ''), type: d.type, guild_id: d.guild_id || null, dm: d.type === 1 || d.type === 3 }
+          : { id: cid, name: 'unknown channel', type: 0, guild_id: null, unknown: true };
+        if (--left === 0 && cb) cb();
+      });
+    });
+  }
+
+  function fetchPings(cb) {
+    if (!pingsAvailable()) { if (cb) cb(); return; }
+    api('GET', '/users/@me/mentions?limit=25&roles=false&everyone=false', null, function (err, data) {
+      if (!err && data) { pingState.list = data; pingState.loaded = true; }
+      resolvePingChannels(cb);
+    });
+  }
+
+  function ensureDms(cb) {
+    if (cache.dms) return cb();
+    api('GET', '/users/@me/channels', null, function (err, data) {
+      if (!err) cache.dms = (data || []).sort(function (a, b) { return cmpId(b.last_message_id, a.last_message_id); });
+      cb();
+    });
+  }
+
+  function startPingLoop(token, rerender) {
+    clearTimeout(pingTimer);
+    pingTimer = setTimeout(function () {
+      if (gen !== token) return;
+      if (document.hidden) return startPingLoop(token, rerender);
+      fetchPings(function () {
+        if (gen !== token) return;
+        rerender();
+        startPingLoop(token, rerender);
+      });
+    }, 45000);
+  }
+
+  function badge(n) { return n ? '<span class="badge">' + (n > 99 ? '99+' : n) + '</span>' : ''; }
+
+  function railItem(cls, href, inner, n, title) {
+    return '<div class="rw"><a class="rail-item ' + cls + '" href="' + href + '"' + (title ? ' title="' + esc(title) + '"' : '') + '>' + inner + '</a>' +
+      (n ? '<span class="rbadge">' + (n > 99 ? '99+' : n) + '</span>' : '') + '</div>';
+  }
+
   function viewHome(gid) {
     sset('dl_lastguild', gid);
     var token = ++gen;
@@ -412,12 +525,14 @@
       });
       return;
     }
+    function redraw() { if (gen === token) renderHome(gid); }
     renderHome(gid);
     if (gid === '@me') {
       api('GET', '/users/@me/channels', null, function (err, data) {
         if (gen !== token || err) return;
         cache.dms = (data || []).sort(function (a, b) { return cmpId(b.last_message_id, a.last_message_id); });
         renderHome(gid);
+        fetchPings(redraw);
       });
     } else {
       api('GET', '/guilds/' + gid + '/channels', null, function (err, data) {
@@ -425,23 +540,29 @@
         if (err) { cache.channels[gid] = cache.channels[gid] || []; if (!cache.channels[gid].length) toast(errText(err)); renderHome(gid); return; }
         cache.channels[gid] = data || [];
         renderHome(gid);
+        ensureDms(function () { fetchPings(redraw); });
       });
     }
+    startPingLoop(token, redraw);
   }
 
   function renderHome(gid) {
     var y = window.pageYOffset || 0;
+    var pc = pingCounts();
+    var dmUnread = (cache.dms || []).filter(isUnread).length;
     var h = '<div class="home"><div class="rail">';
-    h += '<a class="rail-item dm' + (gid === '@me' ? ' sel' : '') + '" href="#/g/@me">DMs</a><div class="sep"></div>';
+    h += railItem('dm' + (gid === '@me' ? ' sel' : ''), '#/g/@me', 'DMs', dmUnread, 'Direct messages');
+    if (pingsAvailable()) h += railItem('pingbtn', '#/pings', '@', pc.total, 'Pings');
+    h += '<div class="sep"></div>';
     var guild = null;
     cache.guilds.forEach(function (g) {
       if (g.id === gid) guild = g;
-      h += '<a class="rail-item' + (g.id === gid ? ' sel' : '') + '" href="#/g/' + g.id + '" title="' + esc(g.name) + '">' +
-        (g.icon ? '<img src="' + esc(guildIcon(g)) + '" alt="" width="48" height="48">' : esc(acronym(g.name))) + '</a>';
+      h += railItem(g.id === gid ? 'sel' : '', '#/g/' + g.id,
+        g.icon ? '<img src="' + esc(guildIcon(g)) + '" alt="" width="48" height="48">' : esc(acronym(g.name)), pc.byGuild[g.id] || 0, g.name);
     });
-    h += '<div class="sep"></div><a class="rail-item gear" href="#/settings">&#9881;</a></div><div class="panel">';
+    h += '<div class="sep"></div>' + railItem('gear', '#/settings', '&#9881;', 0, 'Settings') + '</div><div class="panel">';
     h += '<div class="panel-head">' + (gid === '@me' ? 'Direct Messages' : esc(guild ? guild.name : 'Server')) + '</div>';
-    h += gid === '@me' ? dmListHtml() : channelListHtml(gid);
+    h += gid === '@me' ? dmListHtml(pc) : channelListHtml(gid, pc);
     h += '</div><div class="clear"></div></div>';
     app.innerHTML = h;
     // Fill the screen so the panel colour reaches the bottom (vh units don't exist on Android < 4.4).
@@ -449,7 +570,7 @@
     window.scrollTo(0, y);
   }
 
-  function dmListHtml() {
+  function dmListHtml(pc) {
     if (!cache.dms) return '<div class="empty">Loading\u2026</div>';
     if (!cache.dms.length) return '<div class="empty">No direct messages' + (auth && auth.isBot ? ' (bots cannot see DMs).' : '.') + '</div>';
     return cache.dms.map(function (c) {
@@ -457,17 +578,17 @@
       var pic = (c.type === 1 && first)
         ? '<img src="' + esc(avatarUrl(first, 64)) + '" alt="">'
         : '<span class="rail-item ph" style="display:inline-block;width:32px;height:32px;line-height:32px;border-radius:16px;margin:0 10px 0 0;font-size:12px;background:#5865f2;color:#fff;text-align:center;vertical-align:middle">' + esc(acronym(dmName(c)).charAt(0)) + '</span>';
-      return '<a class="ch dmrow' + (isUnread(c) ? ' unread' : '') + '" href="#/c/@me/' + c.id + '">' + pic + esc(dmName(c)) + '</a>';
+      return '<a class="ch dmrow' + (isUnread(c) ? ' unread' : '') + '" href="#/c/@me/' + c.id + '">' + badge(pc.byChannel[c.id]) + pic + esc(dmName(c)) + '</a>';
     }).join('');
   }
 
-  function channelListHtml(gid) {
+  function channelListHtml(gid, pc) {
     var chs = cache.channels[gid];
     if (!chs) return '<div class="empty">Loading channels\u2026</div>';
     var texts = chs.filter(function (c) { return c.type === 0 || c.type === 5; }).sort(sortByPos);
     var cats = chs.filter(function (c) { return c.type === 4; }).sort(sortByPos);
     function row(c) {
-      return '<a class="ch' + (isUnread(c) ? ' unread' : '') + '" href="#/c/' + gid + '/' + c.id + '"><span class="hash">#</span>' + esc(c.name) + '</a>';
+      return '<a class="ch' + (isUnread(c) ? ' unread' : '') + '" href="#/c/' + gid + '/' + c.id + '">' + badge(pc.byChannel[c.id]) + '<span class="hash">#</span>' + esc(c.name) + '</a>';
     }
     var h = '';
     texts.filter(function (c) { return !c.parent_id; }).forEach(function (c) { h += row(c); });
@@ -478,6 +599,62 @@
       kids.forEach(function (c) { h += row(c); });
     });
     return h || '<div class="empty">No text channels.</div>';
+  }
+
+  /* ---- pings page ---- */
+
+  function guildName(gid) {
+    if (gid === '@me') return 'Direct message';
+    var g = null;
+    (cache.guilds || []).forEach(function (x) { if (x.id === gid) g = x; });
+    return g ? g.name : '';
+  }
+
+  function plainText(m) {
+    var users = {};
+    (m.mentions || []).forEach(function (u) { users[u.id] = userName(u); });
+    return String(m.content || '')
+      .replace(/<@!?(\d+)>/g, function (x, id) { return '@' + (users[id] || 'user'); })
+      .replace(/<a?:(\w+):\d+>/g, ':$1:').replace(/<#\d+>/g, '#channel').replace(/<@&\d+>/g, '@role')
+      .replace(/(\*\*|__|~~|\|\||`+)/g, '')
+      .replace(/\s+/g, ' ');
+  }
+
+  function viewPings() {
+    var token = ++gen;
+    function draw() { if (gen === token) renderPings(); }
+    renderPings();
+    if (!cache.guilds) {
+      api('GET', '/users/@me/guilds', null, function (err, data) { if (!err) cache.guilds = data || []; draw(); });
+    }
+    if (pingsAvailable()) { fetchPings(draw); startPingLoop(token, draw); }
+  }
+
+  function renderPings() {
+    var last = sget('dl_lastguild') || '@me';
+    var h = '<div class="set-wrap"><div class="set-head"><a href="#/g/' + esc(last) + '">&#8249;</a> Pings</div>';
+    if (!pingsAvailable()) {
+      h += '<div class="empty">Pings need a user account. Bot tokens can\u2019t list mentions.</div>';
+    } else if (!pingState.loaded) {
+      h += '<div class="empty">Loading\u2026</div>';
+    } else if (!pingState.list.length) {
+      h += '<div class="empty">No recent mentions.</div>';
+    } else {
+      h += '<p class="help">Highlighted: mentions from the last 24 hours in channels you haven\u2019t opened since. Tap one to jump to the message.</p>';
+      pingState.list.forEach(function (m) {
+        var g = pingGuild(m), meta = channelMeta(m.channel_id), unread = pingUnread(m);
+        var where = meta ? ((meta.dm || meta.type === 1 || meta.type === 3) ? '@' + meta.name : '#' + meta.name) : 'a channel';
+        var sub = g ? guildName(g) : '';
+        var inner = '<img class="av" src="' + esc(avatarUrl(m.author || {}, 64)) + '" alt="" width="36" height="36">' +
+          '<div class="pi-top"><b>' + esc(userName(m.author)) + '</b> in <b>' + esc(where) + '</b>' + (sub && g !== '@me' ? ' \u00B7 ' + esc(sub) : '') +
+          ' <span class="time">' + fmtStamp(parseTs(m.timestamp)) + '</span></div>' +
+          '<div class="pi-body">' + esc(plainText(m) || '(attachment)').slice(0, 200) + '</div>';
+        h += g
+          ? '<a class="ping-item' + (unread ? ' unread' : '') + '" href="#/c/' + g + '/' + m.channel_id + '/' + m.id + '">' + inner + '</a>'
+          : '<div class="ping-item">' + inner + '</div>';
+      });
+    }
+    app.innerHTML = h + '</div>';
   }
 
   /* ------------------------------------------------------------------ chat */
@@ -493,10 +670,11 @@
     if (chat) { clearTimeout(chat.timer); chat = null; }
   }
 
-  function viewChat(gid, cid) {
+  function viewChat(gid, cid, jump) {
     var c = chat = {
       gid: gid, cid: cid, gen: ++gen, messages: [], hasMore: true, loaded: false, sig: '', fails: 0,
-      reply: null, edit: null, ping: true, file: null, lastTyping: 0, sending: false, scrollNext: true, anchor: null, timer: null
+      reply: null, edit: null, ping: true, file: null, lastTyping: 0, sending: false, scrollNext: true, anchor: null, timer: null,
+      jump: jump || null, detached: false, picker: null
     };
     var info = findChannel(gid, cid);
     var title = info ? channelTitle(info) : '#channel';
@@ -508,6 +686,7 @@
       '<div class="msgs" id="msgs"><div class="empty">Loading messages\u2026</div></div>' +
       '<div class="composer" id="composer"><div id="cbar" class="cbar hide"></div><div class="crow">' +
       (canUpload ? '<div class="c-btn"><button type="button" class="cbtn" data-act="attach">+</button></div>' : '') +
+      '<div class="c-btn"><button type="button" class="cbtn" data-act="emoji">&#9786;</button></div>' +
       '<div class="c-in"><textarea id="input" rows="1" placeholder="Message ' + esc(title) + '"></textarea></div>' +
       '<div class="c-btn"><button type="button" class="cbtn send" data-act="send">&#10148;</button></div></div>' +
       (canUpload ? '<input type="file" id="fileinput">' : '') + '</div>';
@@ -560,6 +739,7 @@
 
   function schedule(c) {
     clearTimeout(c.timer);
+    if (c.detached) return;
     var delay = Math.max(2, S.poll) * 1000 * (1 + Math.min(c.fails, 4));
     c.timer = setTimeout(function () {
       if (chat !== c) return;
@@ -568,16 +748,20 @@
     }, delay);
   }
 
-  function setBanner(text) {
+  function setBanner(text, withLatest) {
     var b = $('banner'); if (!b) return;
-    if (text) { b.innerHTML = esc(text); removeClass(b, 'hide'); } else { addClass(b, 'hide'); }
+    if (text) {
+      b.innerHTML = esc(text) + (withLatest ? ' <a data-act="tolatest" style="color:#1e1f22;text-decoration:underline;font-weight:bold">Jump to latest</a>' : '');
+      removeClass(b, 'hide');
+    } else { addClass(b, 'hide'); }
   }
 
   function fetchLatest(c) {
     api('GET', '/channels/' + c.cid + '/messages?limit=' + S.limit, null, function (err, data) {
-      if (chat !== c) return;
+      if (chat !== c || c.detached) return;
       if (err) return chatError(c, err);
       c.fails = 0; setBanner('');
+      var firstLoad = !c.loaded;
       var msgs = sortById(data || []);
       if (!c.loaded) {
         c.messages = msgs;
@@ -592,6 +776,33 @@
       renderMessages(c);
       markSeen(c);
       schedule(c);
+      if (firstLoad) afterFirstLoad(c);
+    });
+  }
+
+  // Opened from the Pings page: scroll to the message, loading an older window if it isn't in the latest page.
+  function focusMsg(id) {
+    var el = document.querySelector('[data-mid="' + id + '"]');
+    if (!el) return;
+    var top = el.getBoundingClientRect().top + (window.pageYOffset || 0) - 110;
+    window.scrollTo(0, Math.max(0, top));
+    addClass(el, 'flash');
+    setTimeout(function () { removeClass(el, 'flash'); }, 2500);
+  }
+
+  function afterFirstLoad(c) {
+    if (!c.jump) return;
+    var id = c.jump; c.jump = null;
+    if (findMsg(c, id)) return focusMsg(id);
+    api('GET', '/channels/' + c.cid + '/messages?around=' + id + '&limit=' + S.limit, null, function (err, data) {
+      if (chat !== c) return;
+      if (err) return toast(errText(err));
+      clearTimeout(c.timer);
+      c.messages = sortById(data || []);
+      c.hasMore = true; c.detached = true; c.scrollNext = false; c.anchor = null;
+      renderMessages(c, true);
+      setBanner('Viewing an older part of the chat.', true);
+      focusMsg(id);
     });
   }
 
@@ -612,6 +823,7 @@
   }
 
   function markSeen(c) {
+    if (c.detached) return;
     var last = c.messages[c.messages.length - 1];
     if (last && seen[c.cid] !== last.id) { seen[c.cid] = last.id; sset('dl_seen', JSON.stringify(seen)); }
   }
@@ -631,11 +843,11 @@
       (m.mentions || []).forEach(function (u) { users[u.id] = userName(u); });
     });
     (cache.channels[c.gid] || []).forEach(function (ch) { channels[ch.id] = ch.name; });
-    return { users: users, roles: cache.roles[c.gid] || {}, channels: channels, img: proxied };
+    return { users: users, roles: cache.roles[c.gid] || {}, channels: channels, img: proxied, emojiBase: emojiBase() };
   }
 
   function renderMessages(c, force) {
-    var sig = c.messages.map(function (m) { return m.id + ':' + (m.edited_timestamp || '') + ':' + reactSig(m) + ':' + (m.embeds ? m.embeds.length : 0); }).join('|') + '#' + c.hasMore;
+    var sig = c.messages.map(function (m) { return m.id + ':' + (m.edited_timestamp || '') + ':' + reactSig(m) + ':' + (m.embeds ? m.embeds.length : 0) + (m.pinned ? 'p' : ''); }).join('|') + '#' + c.hasMore;
     if (!force && sig === c.sig) return;
     c.sig = sig;
     var box = $('msgs');
@@ -663,6 +875,13 @@
 
   var NORMAL = { 0: 1, 19: 1, 20: 1 };
 
+  function mentionsMe(m) {
+    if (m.mention_everyone) return true;
+    var list = m.mentions || [];
+    for (var i = 0; i < list.length; i++) if (me && list[i].id === me.id) return true;
+    return false;
+  }
+
   function snippet(text, n) {
     return String(text || '').replace(/\s+/g, ' ').slice(0, n || 80);
   }
@@ -677,17 +896,50 @@
     return '<a href="' + esc(proxied(o.link || o.url)) + '" target="_blank"><img' + (o.cls ? ' class="' + o.cls + '"' : '') + ' src="' + esc(src) + '"' + (d ? ' width="' + d.w + '" height="' + d.h + '"' : '') + ' alt=""></a>';
   }
 
+  var VIDEO_EXT = /\.(mp4|m4v|mov|webm|3gp)$/i, AUDIO_EXT = /\.(mp3|m4a|aac|ogg|oga|opus|wav|flac)$/i;
+
+  function sizeLabel(a) {
+    if (!a.size) return '';
+    return a.size > 1048576 ? (a.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(a.size / 1024)) + ' KB';
+  }
+
+  // Native <video>/<audio>. preload="none" so nothing downloads until the user taps play (kind to old data plans),
+  // and a link underneath lets the phone's own player/downloader take over if the browser can't decode the file.
+  function playerHtml(a, kind) {
+    var cap = '<div class="pcap"><a href="' + esc(a.url) + '" target="_blank">' + esc(a.filename || kind) + '</a>' + (a.size ? ' <small>' + sizeLabel(a) + '</small>' : '') + '</div>';
+    if (S.images === 'off') return '<div class="att">' + cap + '</div>';
+    var type = a.content_type ? ' type="' + esc(a.content_type) + '"' : '';
+    if (kind === 'video') {
+      var d = fit(a.width, a.height, maxImg());
+      return '<div class="att"><video class="vid" controls preload="none" playsinline webkit-playsinline' +
+        (d ? ' width="' + d.w + '" height="' + d.h + '"' : ' style="width:100%;max-width:320px"') +
+        '><source src="' + esc(a.url) + '"' + type + '>This browser can\u2019t play this video.</video>' + cap + '</div>';
+    }
+    return '<div class="att"><audio class="aud" controls preload="none"><source src="' + esc(a.url) + '"' + type + '></audio>' +
+      (a.waveform ? '<div class="pcap">Voice message</div>' : cap) + '</div>';
+  }
+
   function attHtml(a) {
+    var ct = a.content_type || '';
+    if (ct.indexOf('video/') === 0 || (!ct && VIDEO_EXT.test(a.filename || ''))) return playerHtml(a, 'video');
+    if (ct.indexOf('audio/') === 0 || (!ct && AUDIO_EXT.test(a.filename || ''))) return playerHtml(a, 'audio');
     var isImg = (a.content_type && a.content_type.indexOf('image/') === 0) || (!a.content_type && a.width && a.height);
     if (isImg) {
       return '<div class="att">' + mediaHtml({ url: a.proxy_url || a.url, link: a.url, w: a.width, h: a.height, type: a.content_type, label: a.filename }) + '</div>';
     }
-    var kb = a.size ? (a.size > 1048576 ? (a.size / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(a.size / 1024)) + ' KB') : '';
+    var kb = sizeLabel(a);
     return '<a class="file" href="' + esc(a.url) + '" target="_blank">' + esc(a.filename || 'file') + (kb ? '<small>' + kb + '</small>' : '') + '</a>';
   }
 
   function embedHtml(e, ctx) {
     var im;
+    if (e.type === 'gifv' && e.video && e.video.url && S.images !== 'off') {
+      var th = e.thumbnail, vd = fit(e.video.width, e.video.height, maxImg());
+      return '<div class="att"><video class="vid" controls loop muted preload="none" playsinline webkit-playsinline' +
+        (th ? ' poster="' + esc(proxied(th.proxy_url || th.url)) + '"' : '') +
+        (vd ? ' width="' + vd.w + '" height="' + vd.h + '"' : ' style="width:100%;max-width:320px"') +
+        '><source src="' + esc(e.video.url) + '" type="video/mp4"></video></div>';
+    }
     if (e.type === 'image' || e.type === 'gifv') {
       im = e.thumbnail || e.image;
       if (!im) return '';
@@ -715,7 +967,7 @@
     return '<div class="reacts">' + m.reactions.map(function (r) {
       var face = r.emoji.id
         ? '<img src="' + esc(proxied('https://cdn.discordapp.com/emojis/' + r.emoji.id + '.png?size=32')) + '" alt="">'
-        : esc(r.emoji.name);
+        : glyph(r.emoji.name);
       return '<span class="react' + (r.me ? ' me' : '') + '" data-act="react" data-mid="' + m.id + '" data-emoji="' + esc(encodeURIComponent(reactKey(r.emoji))) + '">' + face + '<b>' + r.count + '</b></span>';
     }).join('') + '</div>';
   }
@@ -753,12 +1005,13 @@
     var group = prev && NORMAL[prev.type] && m.type !== 19 && prev.author && prev.author.id === a.id &&
       (parseTs(m.timestamp) - parseTs(prev.timestamp) < 420000);
     var reply = (!group && m.type === 19) ? replyHtml(m) : '';
-    var h = '<div class="msg' + (group ? '' : ' first') + (reply ? ' hasreply' : '') + '" data-mid="' + m.id + '">' + reply;
+    var h = '<div class="msg' + (group ? '' : ' first') + (reply ? ' hasreply' : '') + (m.pinned ? ' pinned' : '') + (mentionsMe(m) ? ' mentioned' : '') + '" data-mid="' + m.id + '">' + reply;
     if (!group) {
       h += '<img class="av" src="' + esc(avatarUrl(a, 64)) + '" alt="" width="40" height="40">' +
         '<div class="head"><span class="name">' + esc(userName(a)) + '</span>' + (a.bot ? '<span class="bot">BOT</span>' : '') +
         '<span class="time">' + fmtStamp(parseTs(m.timestamp)) + '</span></div>';
     }
+    if (m.pinned) h += '<div class="pinlabel">Pinned</div>';
     if (m.content || m.edited_timestamp) {
       h += '<div class="body">' + MD.render(m.content || '', ctx) + (m.edited_timestamp ? ' <span class="edited">(edited)</span>' : '') + '</div>';
     }
@@ -831,6 +1084,7 @@
       ta.value = ''; c.reply = null; c.file = null;
       var fi = $('fileinput'); if (fi) { try { fi.value = ''; } catch (e) {} }
       autosize(); updateBar();
+      if (c.detached) { c.detached = false; c.loaded = false; c.scrollNext = true; setBanner(''); fetchLatest(c); return; }
       if (data && !c.messages.some(function (m) { return m.id === data.id; })) c.messages.push(data);
       c.scrollNext = true;
       renderMessages(c, true);
@@ -855,8 +1109,9 @@
     var mine = m.author && me && m.author.id === me.id;
     var h = '<div class="shade" data-act="closesheet"></div><div class="sheet">' +
       '<div class="sheet-title">' + esc(userName(m.author)) + ': ' + esc(snippet(m.content, 60) || '(attachment)') + '</div><div class="quick">';
-    QUICK.forEach(function (e) { h += '<span data-act="quickreact" data-mid="' + mid + '" data-emoji="' + esc(encodeURIComponent(e)) + '">' + e + '</span>'; });
+    QUICK.forEach(function (e) { h += '<span data-act="quickreact" data-mid="' + mid + '" data-emoji="' + esc(encodeURIComponent(e)) + '">' + glyph(e) + '</span>'; });
     h += '</div>';
+    h += '<a class="item" data-act="morereact" data-mid="' + mid + '">Add reaction\u2026</a>';
     if (NORMAL[m.type]) h += '<a class="item" data-act="reply" data-mid="' + mid + '">Reply</a>';
     if (mine && m.type !== 7) h += '<a class="item" data-act="edit" data-mid="' + mid + '">Edit message</a>';
     if (m.content) h += '<a class="item" data-act="copy" data-mid="' + mid + '">Copy text</a>';
@@ -950,6 +1205,14 @@
         el.parentNode.replaceChild(img, el);
         break;
       case 'logout': logout(''); break;
+      case 'emoji': togglePicker('compose'); break;
+      case 'morereact': togglePicker('react', mid); break;
+      case 'closepicker': closePicker(); break;
+      case 'pickertab': if (c && c.picker) { c.picker.tab = el.getAttribute('data-tab'); renderPicker(); } break;
+      case 'pickemoji': pickEmoji(decodeURIComponent(el.getAttribute('data-e'))); break;
+      case 'tolatest':
+        if (c) { c.detached = false; c.loaded = false; c.scrollNext = true; setBanner(''); fetchLatest(c); }
+        break;
       case 'loginmode': setLoginMode(el.getAttribute('data-mode')); break;
       case 'retry': if (retryFn) retryFn(); break;
     }
@@ -978,6 +1241,108 @@
     }
   }
 
+
+  /* ------------------------------------------------------------------ emoji picker */
+
+  var EMOJI_CATS = [
+    ['\uD83D\uDE00', 'Smileys', '\uD83D\uDE00 \uD83D\uDE03 \uD83D\uDE04 \uD83D\uDE01 \uD83D\uDE06 \uD83D\uDE05 \uD83D\uDE02 \uD83E\uDD23 \uD83D\uDE0A \uD83D\uDE07 \uD83D\uDE42 \uD83D\uDE43 \uD83D\uDE09 \uD83D\uDE0C \uD83D\uDE0D \uD83D\uDE18 \uD83D\uDE17 \uD83D\uDE19 \uD83D\uDE1A \uD83D\uDE0B \uD83D\uDE1B \uD83D\uDE1D \uD83D\uDE1C \uD83E\uDD2A \uD83E\uDD28 \uD83E\uDDD0 \uD83E\uDD13 \uD83D\uDE0E \uD83E\uDD29 \uD83D\uDE0F \uD83D\uDE12 \uD83D\uDE1E \uD83D\uDE14 \uD83D\uDE1F \uD83D\uDE15 \uD83D\uDE41 \u2639\uFE0F \uD83D\uDE23 \uD83D\uDE16 \uD83D\uDE2B \uD83D\uDE29 \uD83D\uDE22 \uD83D\uDE2D \uD83D\uDE24 \uD83D\uDE20 \uD83D\uDE21 \uD83E\uDD2C \uD83E\uDD2F \uD83D\uDE33 \uD83D\uDE31 \uD83D\uDE28 \uD83D\uDE30 \uD83D\uDE25 \uD83D\uDE13 \uD83E\uDD17 \uD83E\uDD14 \uD83E\uDD2D \uD83E\uDD2B \uD83E\uDD25 \uD83D\uDE36 \uD83D\uDE10 \uD83D\uDE11 \uD83D\uDE2C \uD83D\uDE44 \uD83D\uDE2F \uD83D\uDE26 \uD83D\uDE27 \uD83D\uDE2E \uD83D\uDE32 \uD83D\uDE34 \uD83E\uDD24 \uD83D\uDE2A \uD83D\uDE35 \uD83E\uDD10 \uD83E\uDD22 \uD83E\uDD2E \uD83E\uDD27 \uD83D\uDE37 \uD83E\uDD12 \uD83E\uDD15 \uD83E\uDD11 \uD83E\uDD20 \uD83D\uDE08 \uD83D\uDC7F \uD83D\uDC79 \uD83D\uDC7A \uD83E\uDD21 \uD83D\uDCA9 \uD83D\uDC7B \uD83D\uDC80 \uD83D\uDC7D \uD83D\uDC7E \uD83E\uDD16 \uD83C\uDF83 \uD83D\uDE3A \uD83D\uDE38 \uD83D\uDE39 \uD83D\uDE3B \uD83D\uDE3C \uD83D\uDE3D \uD83D\uDE40 \uD83D\uDE3F \uD83D\uDE3E'],
+    ['\uD83D\uDC4B', 'People', '\uD83D\uDC4D \uD83D\uDC4E \uD83D\uDC4C \u270C\uFE0F \uD83E\uDD1E \uD83E\uDD1F \uD83E\uDD18 \uD83E\uDD19 \uD83D\uDC48 \uD83D\uDC49 \uD83D\uDC46 \uD83D\uDC47 \u261D\uFE0F \u270B \uD83E\uDD1A \uD83D\uDD90 \uD83D\uDD96 \uD83D\uDC4B \uD83E\uDD0F \uD83D\uDCAA \uD83D\uDE4F \uD83E\uDD1D \uD83D\uDC4F \uD83D\uDE4C \uD83D\uDC50 \uD83E\uDD32 \u270D\uFE0F \uD83D\uDC85 \uD83D\uDC40 \uD83D\uDC41 \uD83D\uDC45 \uD83D\uDC44 \uD83E\uDDE0 \uD83D\uDC76 \uD83D\uDC66 \uD83D\uDC67 \uD83D\uDC68 \uD83D\uDC69 \uD83D\uDC74 \uD83D\uDC75 \uD83D\uDE4B \uD83D\uDE45 \uD83D\uDE46 \uD83E\uDD37 \uD83E\uDD26 \uD83D\uDC81 \uD83D\uDE47'],
+    ['\uD83D\uDC36', 'Nature', '\uD83D\uDC36 \uD83D\uDC31 \uD83D\uDC2D \uD83D\uDC39 \uD83D\uDC30 \uD83E\uDD8A \uD83D\uDC3B \uD83D\uDC3C \uD83D\uDC28 \uD83D\uDC2F \uD83E\uDD81 \uD83D\uDC2E \uD83D\uDC37 \uD83D\uDC38 \uD83D\uDC35 \uD83D\uDE48 \uD83D\uDE49 \uD83D\uDE4A \uD83D\uDC14 \uD83D\uDC27 \uD83D\uDC26 \uD83D\uDC24 \uD83E\uDD86 \uD83E\uDD85 \uD83E\uDD89 \uD83E\uDD87 \uD83D\uDC3A \uD83D\uDC17 \uD83D\uDC34 \uD83E\uDD84 \uD83D\uDC1D \uD83D\uDC1B \uD83E\uDD8B \uD83D\uDC0C \uD83D\uDC1E \uD83D\uDC1C \uD83E\uDD82 \uD83D\uDC22 \uD83D\uDC0D \uD83E\uDD8E \uD83D\uDC19 \uD83E\uDD91 \uD83E\uDD90 \uD83E\uDD80 \uD83D\uDC21 \uD83D\uDC20 \uD83D\uDC1F \uD83D\uDC2C \uD83D\uDC33 \uD83D\uDC0B \uD83E\uDD88 \uD83D\uDC0A \uD83D\uDC05 \uD83D\uDC06 \uD83E\uDD93 \uD83E\uDD8D \uD83D\uDC18 \uD83E\uDD8F \uD83D\uDC2A \uD83D\uDC2B \uD83E\uDD92 \uD83D\uDC03 \uD83D\uDC02 \uD83D\uDC04 \uD83D\uDC0E \uD83D\uDC16 \uD83D\uDC0F \uD83D\uDC11 \uD83D\uDC10 \uD83E\uDD8C \uD83D\uDC15 \uD83D\uDC29 \uD83D\uDC08 \uD83D\uDC13 \uD83E\uDD83 \uD83D\uDD4A \uD83D\uDC07 \uD83D\uDC01 \uD83D\uDC00 \uD83D\uDC3F \uD83C\uDF35 \uD83C\uDF84 \uD83C\uDF32 \uD83C\uDF33 \uD83C\uDF34 \uD83C\uDF31 \uD83C\uDF3F \u2618\uFE0F \uD83C\uDF40 \uD83C\uDF3E \uD83C\uDF37 \uD83C\uDF39 \uD83C\uDF3A \uD83C\uDF38 \uD83C\uDF3C \uD83C\uDF3B \uD83C\uDF41 \uD83C\uDF42 \uD83C\uDF43 \uD83C\uDF44 \uD83C\uDF0D \uD83C\uDF19 \u2B50 \uD83C\uDF1F \u2600\uFE0F \u26C5 \u2601\uFE0F \u26A1 \uD83D\uDD25 \uD83D\uDCA7 \uD83C\uDF08 \u2744\uFE0F \u2603\uFE0F'],
+    ['\uD83C\uDF54', 'Food', '\uD83C\uDF4F \uD83C\uDF4E \uD83C\uDF50 \uD83C\uDF4A \uD83C\uDF4B \uD83C\uDF4C \uD83C\uDF49 \uD83C\uDF47 \uD83C\uDF53 \uD83C\uDF48 \uD83C\uDF52 \uD83C\uDF51 \uD83C\uDF4D \uD83E\uDD5D \uD83C\uDF45 \uD83C\uDF46 \uD83E\uDD51 \uD83E\uDD66 \uD83E\uDD55 \uD83C\uDF3D \uD83C\uDF36 \uD83E\uDD54 \uD83C\uDF60 \uD83E\uDD50 \uD83C\uDF5E \uD83E\uDD56 \uD83E\uDDC0 \uD83E\uDD5A \uD83C\uDF73 \uD83E\uDD5E \uD83E\uDD53 \uD83E\uDD69 \uD83C\uDF57 \uD83C\uDF56 \uD83C\uDF2D \uD83C\uDF54 \uD83C\uDF5F \uD83C\uDF55 \uD83E\uDD6A \uD83C\uDF2E \uD83C\uDF2F \uD83E\uDD57 \uD83C\uDF5D \uD83C\uDF5C \uD83C\uDF72 \uD83C\uDF5B \uD83C\uDF63 \uD83C\uDF71 \uD83E\uDD5F \uD83C\uDF64 \uD83C\uDF59 \uD83C\uDF5A \uD83C\uDF58 \uD83C\uDF65 \uD83C\uDF62 \uD83C\uDF61 \uD83C\uDF67 \uD83C\uDF68 \uD83C\uDF66 \uD83C\uDF70 \uD83C\uDF82 \uD83C\uDF6E \uD83C\uDF6D \uD83C\uDF6C \uD83C\uDF6B \uD83C\uDF7F \uD83C\uDF69 \uD83C\uDF6A \uD83E\uDD5B \u2615 \uD83C\uDF75 \uD83C\uDF76 \uD83C\uDF7A \uD83C\uDF7B \uD83E\uDD42 \uD83C\uDF77 \uD83E\uDD43 \uD83C\uDF78 \uD83C\uDF79 \uD83C\uDF7E'],
+    ['\u26BD', 'Activity', '\u26BD \uD83C\uDFC0 \uD83C\uDFC8 \u26BE \uD83C\uDFBE \uD83C\uDFD0 \uD83C\uDFC9 \uD83C\uDFB1 \uD83C\uDFD3 \uD83C\uDFF8 \uD83E\uDD4A \uD83E\uDD4B \u26F3 \uD83C\uDFC6 \uD83E\uDD47 \uD83E\uDD48 \uD83E\uDD49 \uD83C\uDFC5 \uD83C\uDFAE \uD83D\uDD79 \uD83C\uDFB2 \uD83C\uDFAF \uD83C\uDFB3 \uD83C\uDFB0 \uD83E\uDDE9 \uD83C\uDFA8 \uD83C\uDFAC \uD83C\uDFA4 \uD83C\uDFA7 \uD83C\uDFBC \uD83C\uDFB9 \uD83E\uDD41 \uD83C\uDFB7 \uD83C\uDFBA \uD83C\uDFB8 \uD83C\uDFBB \uD83C\uDFAD \uD83C\uDFAA'],
+    ['\uD83D\uDE97', 'Travel', '\uD83D\uDE97 \uD83D\uDE95 \uD83D\uDE99 \uD83D\uDE8C \uD83D\uDE8E \uD83C\uDFCE \uD83D\uDE93 \uD83D\uDE91 \uD83D\uDE92 \uD83D\uDE9A \uD83D\uDE9C \uD83D\uDEB2 \uD83D\uDEF5 \uD83C\uDFCD \uD83D\uDEA8 \uD83D\uDE82 \u2708\uFE0F \uD83D\uDE80 \uD83D\uDEF8 \uD83D\uDE81 \u26F5 \uD83D\uDEA4 \uD83D\uDEA2 \u2693 \uD83D\uDDFA \uD83C\uDFE0 \uD83C\uDFE1 \uD83C\uDFE2 \uD83C\uDFE5 \uD83C\uDFEB \uD83C\uDFF0 \u26EA \uD83C\uDF0B \u26F0 \uD83C\uDFD6 \uD83C\uDFDD \uD83C\uDF03 \uD83C\uDF06 \uD83C\uDF09'],
+    ['\uD83D\uDCA1', 'Objects', '\u231A \uD83D\uDCF1 \uD83D\uDCBB \u2328\uFE0F \uD83D\uDDA5 \uD83D\uDDA8 \uD83D\uDDB1 \uD83D\uDCBE \uD83D\uDCBF \uD83D\uDCF7 \uD83D\uDCF9 \uD83C\uDFA5 \uD83D\uDCFA \uD83D\uDCFB \u23F0 \uD83D\uDD0B \uD83D\uDD0C \uD83D\uDCA1 \uD83D\uDD26 \uD83D\uDCB0 \uD83D\uDCB5 \uD83D\uDCB3 \uD83D\uDC8E \uD83D\uDD27 \uD83D\uDD28 \u2699\uFE0F \uD83D\uDD2B \uD83D\uDCA3 \uD83D\uDD2A \uD83D\uDEE1 \uD83D\uDD2E \uD83D\uDC8A \uD83D\uDC89 \uD83D\uDD11 \uD83D\uDEAA \uD83D\uDECF \uD83E\uDDF8 \uD83C\uDF81 \uD83C\uDF88 \uD83C\uDF89 \uD83C\uDF8A \u2709\uFE0F \uD83D\uDCE6 \uD83D\uDCDD \uD83D\uDCCE \uD83D\uDCCC \u2702\uFE0F \uD83D\uDD12 \uD83D\uDD13 \uD83D\uDD14 \uD83D\uDD0D \uD83D\uDCDA \uD83D\uDCD6'],
+    ['\u2764\uFE0F', 'Symbols', '\u2764\uFE0F \uD83E\uDDE1 \uD83D\uDC9B \uD83D\uDC9A \uD83D\uDC99 \uD83D\uDC9C \uD83D\uDDA4 \uD83D\uDC94 \u2763\uFE0F \uD83D\uDC95 \uD83D\uDC9E \uD83D\uDC93 \uD83D\uDC97 \uD83D\uDC96 \uD83D\uDC98 \uD83D\uDC9D \uD83D\uDCAF \uD83D\uDCA2 \uD83D\uDCA5 \uD83D\uDCAB \uD83D\uDCA6 \uD83D\uDCA8 \uD83D\uDCA4 \u2705 \u274C \u2753 \u2757 \u2B55 \u26A0\uFE0F \uD83D\uDEAB \u267B\uFE0F \u2714\uFE0F \u2795 \u2796 \u2716\uFE0F \u27A1\uFE0F \u2B05\uFE0F \u2B06\uFE0F \u2B07\uFE0F \uD83D\uDD34 \uD83D\uDD35 \u26AB \u26AA \u25B6\uFE0F \u23F8 \u23F9 \u23E9 \u23EA \uD83D\uDD00 \uD83D\uDD01 \uD83C\uDFB5 \uD83C\uDFB6 \u2122\uFE0F \u00A9\uFE0F \u00AE\uFE0F']
+  ];
+  EMOJI_CATS.forEach(function (c) { c[2] = c[2].split(' '); });
+
+  var CUSTOM_RE = /^<(a?):(\w+):(\d+)>$/;
+
+  function emojiCell(e) {
+    var m = CUSTOM_RE.exec(e);
+    var body = m
+      ? '<img class="emoji big" src="' + esc(proxied('https://cdn.discordapp.com/emojis/' + m[3] + '.png?size=48')) + '" alt=":' + esc(m[2]) + ':">'
+      : glyph(e);
+    return '<span class="em" data-act="pickemoji" data-e="' + esc(encodeURIComponent(e)) + '">' + body + '</span>';
+  }
+
+  function fetchEmojis(gid, cb) {
+    api('GET', '/guilds/' + gid + '/emojis', null, function (err, data) {
+      cache.emojis[gid] = err ? [] : (data || []).filter(function (x) { return x.available !== false; });
+      cb();
+    });
+  }
+
+  function closePicker() {
+    var c = chat; if (c) c.picker = null;
+    var p = $('picker'); if (p && p.parentNode) p.parentNode.removeChild(p);
+    adjustPad();
+  }
+
+  function togglePicker(mode, mid) {
+    var c = chat; if (!c) return;
+    closeSheet();
+    if (c.picker && mode === 'compose' && c.picker.mode === 'compose') return closePicker();
+    c.picker = { mode: mode, mid: mid || null, tab: recent.length ? 'recent' : '0' };
+    if (c.gid !== '@me' && !cache.emojis[c.gid]) {
+      fetchEmojis(c.gid, function () { if (chat === c && c.picker) renderPicker(); });
+    }
+    renderPicker();
+  }
+
+  function renderPicker() {
+    var c = chat, pk = c && c.picker, comp = $('composer');
+    if (!pk || !comp) return;
+    var old = $('picker'); if (old && old.parentNode) old.parentNode.removeChild(old);
+    var custom = c.gid !== '@me' ? (cache.emojis[c.gid] || []) : [];
+    var tabs = [];
+    if (recent.length) tabs.push(['recent', 'Recent']);
+    EMOJI_CATS.forEach(function (cat, i) { tabs.push([String(i), cat[0]]); });
+    if (custom.length) tabs.push(['server', 'Server']);
+    var h = '<div class="pk-tabs">';
+    tabs.forEach(function (t) {
+      var label = (t[0] === 'recent' || t[0] === 'server') ? esc(t[1]) : glyph(t[1]);
+      h += '<span class="pk-tab' + (pk.tab === t[0] ? ' sel' : '') + '" data-act="pickertab" data-tab="' + t[0] + '">' + label + '</span>';
+    });
+    h += '<span class="pk-close" data-act="closepicker">&times;</span></div>';
+    var list = [];
+    if (pk.tab === 'recent') list = recent;
+    else if (pk.tab === 'server') list = custom.map(function (x) { return '<' + (x.animated ? 'a' : '') + ':' + x.name + ':' + x.id + '>'; });
+    else list = (EMOJI_CATS[parseInt(pk.tab, 10)] || EMOJI_CATS[0])[2];
+    var ph = Math.max(120, Math.min(210, Math.round((window.innerHeight || 600) * 0.35)));
+    h += '<div class="pk-grid" style="height:' + ph + 'px">' + list.map(emojiCell).join('') + '</div>';
+    if (pk.mode === 'react') h = '<div class="pk-note">Pick a reaction</div>' + h;
+    if (S.emoji !== 'image' && pk.tab !== 'recent') h += '<div class="pk-note small">Seeing boxes? Settings &gt; Emoji style &gt; Images.</div>';
+    var div = document.createElement('div');
+    div.id = 'picker'; div.className = 'picker'; div.innerHTML = h;
+    comp.insertBefore(div, comp.firstChild);
+    adjustPad();
+  }
+
+  function insertAtCursor(str) {
+    var ta = $('input'); if (!ta) return;
+    var v = ta.value, st = v.length, en = v.length;
+    try { if (typeof ta.selectionStart === 'number') { st = ta.selectionStart; en = ta.selectionEnd; } } catch (e) {}
+    ta.value = v.slice(0, st) + str + v.slice(en);
+    var pos = st + str.length;
+    try { ta.setSelectionRange(pos, pos); } catch (e2) {}
+    autosize();
+  }
+
+  function pickEmoji(e) {
+    var c = chat; if (!c || !c.picker) return;
+    var i = recent.indexOf(e); if (i > -1) recent.splice(i, 1);
+    recent.unshift(e); recent = recent.slice(0, 24);
+    sset('dl_recent', JSON.stringify(recent));
+    if (c.picker.mode === 'react') {
+      var m = CUSTOM_RE.exec(e), mid = c.picker.mid;
+      closePicker();
+      toggleReaction(mid, m ? m[2] + ':' + m[3] : e);
+    } else {
+      insertAtCursor(e);
+    }
+  }
+
   /* ------------------------------------------------------------------ settings */
 
   function optionsHtml(opts, cur) {
@@ -994,6 +1359,7 @@
       '<label class="lbl" for="set_theme">Theme</label><select class="field" id="set_theme">' + optionsHtml([['dark', 'Dark'], ['light', 'Light'], ['amoled', 'AMOLED black']], S.theme) + '</select>' +
       '<label class="lbl" for="set_fontSize">Text size</label><select class="field" id="set_fontSize">' + optionsHtml([[13, 'Small'], [15, 'Normal'], [17, 'Large'], [19, 'Extra large']], S.fontSize) + '</select>' +
       '<label class="lbl" for="set_images">Images</label><select class="field" id="set_images">' + optionsHtml([['on', 'Load automatically'], ['tap', 'Tap to load (saves data)'], ['off', 'Never load']], S.images) + '</select>' +
+      '<label class="lbl" for="set_emoji">Emoji style</label><select class="field" id="set_emoji">' + optionsHtml([['native', 'Device font'], ['image', 'Images (if emoji show as boxes)']], S.emoji) + '</select>' +
       '<label class="lbl" for="set_limit">Messages to load</label><select class="field" id="set_limit">' + optionsHtml([[20, '20'], [40, '40'], [75, '75'], [100, '100']], S.limit) + '</select>' +
       '<label class="lbl" for="set_poll">Refresh every</label><select class="field" id="set_poll">' + optionsHtml([[3, '3 seconds'], [5, '5 seconds'], [10, '10 seconds'], [20, '20 seconds']], S.poll) + '</select>' +
       '<label class="chk" style="display:block;margin:0 0 16px"><input type="checkbox" id="set_enterSends"' + (S.enterSends ? ' checked' : '') + '> Enter key sends the message</label>' +

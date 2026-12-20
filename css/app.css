@@ -213,3 +213,61 @@ body.t-amoled .msg .av { background: #5865f2; }
 .tabs:after { content: ""; display: block; clear: both; }
 body.t-light .tabs { background: #e3e5e8; }
 body.t-light .tab.sel { background: #fff; color: #060607; }
+
+/* ---------- pings: badges + page ---------- */
+.rw { position: relative; width: 48px; margin: 0 auto 8px; }
+.rw .rail-item { margin: 0; }
+.rail-item.pingbtn { background: #313338; font-size: 20px; }
+body.t-light .rail-item.pingbtn { background: #fff; }
+.badge { float: right; background: #da373c; color: #fff; border-radius: 9px; min-width: 18px; height: 18px; padding: 0 5px; margin-top: 2px; font-size: 12px; line-height: 18px; text-align: center; font-weight: bold; }
+.ch.dmrow .badge { margin-top: 7px; }
+.rbadge { position: absolute; right: -8px; bottom: -4px; background: #da373c; color: #fff; border: 3px solid #1e1f22; border-radius: 10px; min-width: 22px; height: 20px; padding: 0 3px; font-size: 11px; line-height: 14px; font-weight: bold; text-align: center; }
+body.t-light .rbadge { border-color: #e3e5e8; }
+body.t-amoled .rbadge { border-color: #000; }
+.ping-item { display: block; position: relative; padding: 10px 10px 10px 56px; margin: 0 0 8px; background: #2b2d31; border-radius: 6px; color: inherit; }
+.ping-item .av { position: absolute; left: 10px; top: 10px; width: 36px; height: 36px; border-radius: 18px; background: #5865f2; }
+.ping-item.unread { background: #323650; box-shadow: inset 3px 0 0 #5865f2; }
+.pi-top { font-size: 13px; color: #b5bac1; }
+.pi-top b { color: #f2f3f5; }
+.pi-body { margin-top: 2px; color: #dbdee1; word-wrap: break-word; }
+body.t-light .ping-item { background: #f2f3f5; }
+body.t-light .ping-item.unread { background: #e6e9fc; }
+body.t-light .pi-top b { color: #060607; }
+body.t-light .pi-body { color: #313338; }
+body.t-amoled .ping-item { background: #0e0e0e; }
+body.t-amoled .ping-item.unread { background: #151a33; }
+
+/* ---------- message highlights: mention (blurple), pinned (yellow) ---------- */
+.msg.mentioned { background: rgba(88,101,242,0.13); -webkit-box-shadow: inset 3px 0 0 #5865f2; box-shadow: inset 3px 0 0 #5865f2; }
+.msg.pinned { background: rgba(240,200,40,0.15); -webkit-box-shadow: inset 3px 0 0 #f0c828; box-shadow: inset 3px 0 0 #f0c828; }
+body.t-light .msg.pinned { background: rgba(240,190,0,0.2); }
+.pinlabel { display: inline-block; margin: 2px 0 1px; padding: 0 5px; border-radius: 3px; background: #f0c828; color: #1e1f22; font-size: 10px; font-weight: bold; text-transform: uppercase; letter-spacing: 0.5px; }
+.msg.flash { background: rgba(250,166,26,0.38); }
+
+/* ---------- media players ---------- */
+.vid { display: block; max-width: 100%; background: #000; border-radius: 6px; }
+.aud { display: block; width: 100%; max-width: 300px; }
+.pcap { margin-top: 2px; font-size: 12px; color: #949ba4; word-wrap: break-word; }
+.pcap small { margin-left: 4px; }
+
+/* ---------- emoji picker ---------- */
+.picker { background: #2b2d31; border-radius: 10px; margin: 0 0 8px; overflow: hidden; }
+body.t-light .picker { background: #f2f3f5; }
+body.t-amoled .picker { background: #0e0e0e; }
+.pk-tabs { position: relative; background: #1e1f22; padding: 4px 40px 4px 4px; white-space: nowrap; overflow-x: auto; }
+body.t-light .pk-tabs { background: #e3e5e8; }
+.pk-tab { display: inline-block; min-width: 36px; height: 34px; padding: 0 6px; border-radius: 6px; line-height: 34px; text-align: center; font-size: 18px; color: #b5bac1; }
+.pk-tab.sel { background: #4e5058; color: #fff; }
+body.t-light .pk-tab.sel { background: #fff; color: #060607; }
+.pk-tab img.emoji { width: 20px; height: 20px; vertical-align: -4px; }
+.pk-close { position: absolute; right: 0; top: 4px; width: 36px; height: 34px; line-height: 32px; text-align: center; font-size: 24px; color: #dbdee1; background: #1e1f22; }
+body.t-light .pk-close { background: #e3e5e8; color: #313338; }
+.pk-grid { overflow-y: auto; padding: 4px; -webkit-overflow-scrolling: touch; }
+.em { display: inline-block; width: 12.5%; height: 40px; text-align: center; font-size: 24px; line-height: 40px; }
+.em:active { background: rgba(255,255,255,0.12); border-radius: 6px; }
+.em img.emoji { width: 26px; height: 26px; vertical-align: middle; }
+.pk-note { padding: 6px 12px; color: #b5bac1; font-size: 13px; }
+.pk-note.small { padding-top: 0; font-size: 11px; color: #949ba4; }
+
+.pi-top .time { display: block; margin-top: 1px; font-size: 11.5px; color: #949ba4; }
+.pk-tab { min-width: 32px; padding: 0 4px; }

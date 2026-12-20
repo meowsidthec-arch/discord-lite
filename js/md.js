@@ -46,6 +46,28 @@
     }
   }
 
+
+  // Unicode emoji -> Twemoji <img> (for old devices whose fonts lack newer emoji).
+  var EMOJI_RE = /(?:\uD83C[\uDDE6-\uDDFF]\uD83C[\uDDE6-\uDDFF]|(?:[\uD83C-\uD83E][\uDC00-\uDFFF](?:\uD83C[\uDFFB-\uDFFF])?|[\u00A9\u00AE\u203C\u2049\u2122\u2139\u2194-\u21AA\u231A-\u23FF\u24C2\u25AA-\u25FE\u2600-\u27BF\u2934\u2935\u2B05-\u2B55\u3030\u303D\u3297\u3299])\uFE0F?(?:\u200D(?:[\uD83C-\uD83E][\uDC00-\uDFFF]|[\u2640\u2642\u2695-\u2708\u2764])\uFE0F?)*)/g;
+
+  function emojiImg(ch, base) {
+    var cps = [], i, c, n;
+    for (i = 0; i < ch.length; i++) {
+      c = ch.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF && i + 1 < ch.length) {
+        n = ch.charCodeAt(i + 1);
+        cps.push(((c - 0xD800) * 0x400 + (n - 0xDC00) + 0x10000).toString(16));
+        i++;
+      } else {
+        cps.push(c.toString(16));
+      }
+    }
+    var hasZwj = false;
+    for (i = 0; i < cps.length; i++) if (cps[i] === '200d') hasZwj = true;
+    if (!hasZwj) cps = cps.filter(function (x) { return x !== 'fe0f'; });
+    return '<img class="emoji" alt="' + ch + '" src="' + base + cps.join('-') + '.png">';
+  }
+
   function render(text, ctx) {
     ctx = ctx || {};
     var users = ctx.users || {}, roles = ctx.roles || {}, channels = ctx.channels || {};
@@ -153,6 +175,11 @@
     flushQuote();
     text = out;
 
+    // 6b. unicode emoji as images (before restoring, so links/code are untouched)
+    if (ctx.emojiBase) {
+      text = text.replace(EMOJI_RE, function (m) { return emojiImg(m, ctx.emojiBase); });
+    }
+
     // 7. restore held fragments (links can hold mentions, so loop a few times)
     for (var pass = 0; pass < 3 && /\u0000\d+\u0000/.test(text); pass++) {
       text = text.replace(/\u0000(\d+)\u0000/g, function (m, n) { return stash[parseInt(n, 10)]; });
@@ -165,7 +192,7 @@
     return text;
   }
 
-  var api = { render: render, esc: esc, formatTimestamp: formatTimestamp };
+  var api = { render: render, esc: esc, formatTimestamp: formatTimestamp, emojiImg: emojiImg };
   root.DLMarkdown = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : this);
