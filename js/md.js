@@ -116,6 +116,21 @@
     text = text.replace(/&lt;(https?:\/\/[^\s&]+)&gt;/g, function (m, url) {
       return hold('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + '</a>');
     });
+    // "fakenitro": emoji and sticker image links (how non-Nitro users send them) show inline instead of as bare links
+    text = text.replace(/https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/emojis\/(\d+)\.(png|webp|gif|jpg)(?:\?[^\s<\u0000]*)?/g, function (m, id, ext) {
+      var nm = /name=([\w\-]+)/.exec(m);
+      var src = 'https://cdn.discordapp.com/emojis/' + id + '.' + (ext === 'gif' ? 'gif' : 'png') + '?size=48';
+      if (ctx.img) src = ctx.img(src);
+      var label = nm ? ':' + esc(nm[1]) + ':' : 'emoji';
+      return hold('<img class="emoji" alt="' + label + '" title="' + label + '" src="' + esc(src) + '">');
+    });
+    text = text.replace(/https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/stickers\/(\d+)\.(png|webp|gif)(?:\?[^\s<\u0000]*)?/g, function (m, id, ext) {
+      var nm = /name=([^&\s<\u0000]+)/.exec(m);
+      var src = 'https://media.discordapp.net/stickers/' + id + '.' + (ext === 'gif' ? 'gif' : 'png') + '?size=160';
+      if (ctx.img) src = ctx.img(src);
+      var label = nm ? esc(decodeURIComponent(nm[1].replace(/\+/g, ' '))) : 'sticker';
+      return hold('<img class="sticker" alt="' + label + '" title="' + label + '" src="' + esc(src) + '">');
+    });
     text = text.replace(/(https?:\/\/[^\s<\u0000]+[^\s<.,;:!?)\]'"\u0000])/g, function (url) {
       return hold('<a href="' + url + '" target="_blank" rel="noopener noreferrer">' + url + '</a>');
     });

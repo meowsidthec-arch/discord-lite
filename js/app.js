@@ -60,6 +60,8 @@
   var chInfo = {};          // channel id -> {name, type, guild_id} for channels we only know from pings
   var pingTimer = null;
   var recent = jget('dl_recent', []);
+  var gifFavs = { loaded: false, list: [], error: null };
+  var searchState = null;
   var pendingLoginMsg = '';
 
   /* ------------------------------------------------------------------ helpers */
@@ -135,9 +137,14 @@
     var r = Math.min(1, max / w, max / h);
     return { w: Math.round(w * r), h: Math.round(h * r) };
   }
+  function isGifUrl(u) { return /\.(gif|apng)(\?|#|$)/i.test(u || ''); }
+  var FAKE_URL_RE = /^https:\/\/(?:cdn\.discordapp\.com|media\.discordapp\.net)\/(?:emojis|stickers)\//;
+
+  // Only Discord's own media proxy understands width/height. Animated formats must NOT be forced to a still format.
   function sizedUrl(url, d, type) {
-    if (!d || !url) return url;
-    var fmt = type === 'image/gif' ? '' : ((type === 'image/png' || type === 'image/webp') ? '&format=png' : '&format=jpeg');
+    if (!d || !url || !CDN_RE.test(url)) return url;
+    var animated = type === 'image/gif' || type === 'image/apng' || type === 'image/webp' || isGifUrl(url);
+    var fmt = animated ? '' : (type === 'image/png' ? '&format=png' : '&format=jpeg');
     return url + (url.indexOf('?') > -1 ? '&' : '?') + 'width=' + d.w + '&height=' + d.h + fmt;
   }
 
@@ -215,6 +222,8 @@
     stopChat();
     closeSheet();
     clearTimeout(pingTimer);
+    closeLightbox();
+    ++gen;   // any response still in flight for the screen we are leaving must not repaint over the new one
     if (!auth) {
       if (parts[0] !== 'login') { location.hash = '#/login'; return; }
       return viewLogin();
@@ -235,6 +244,7 @@
     switch (parts[0]) {
       case 'settings': return viewSettings();
       case 'pings': return viewPings();
+      case 'search': return viewSearch(parts[1], parts[2]);
       case 'c':
         if ((parts[1] === '@me' || okId.test(parts[1] || '')) && okId.test(parts[2] || '')) return viewChat(parts[1], parts[2], okId.test(parts[3] || '') ? parts[3] : null);
         break;
@@ -396,7 +406,7 @@
     cache = { guilds: null, dms: null, channels: {}, roles: {}, emojis: {} };
     sdel('dl_auth');
     pendingLoginMsg = msg || '';
-    pingState = { list: [], loaded: false }; chInfo = {};
+    pingState = { list: [], loaded: false }; chInfo = {}; searchState = null; gifFavs = { loaded: false, list: [], error: null };
     if (location.hash === '#/login') route(); else location.hash = '#/login';
   }
 
@@ -561,7 +571,7 @@
         g.icon ? '<img src="' + esc(guildIcon(g)) + '" alt="" width="48" height="48">' : esc(acronym(g.name)), pc.byGuild[g.id] || 0, g.name);
     });
     h += '<div class="sep"></div>' + railItem('gear', '#/settings', '&#9881;', 0, 'Settings') + '</div><div class="panel">';
-    h += '<div class="panel-head">' + (gid === '@me' ? 'Direct Messages' : esc(guild ? guild.name : 'Server')) + '</div>';
+    h += '<div class="panel-head">' + (gid === '@me' ? 'Direct Messages' : '<a class="panel-search" href="#/search/' + gid + '/_">&#128269;</a>' + esc(guild ? guild.name : 'Server')) + '</div>';
     h += gid === '@me' ? dmListHtml(pc) : channelListHtml(gid, pc);
     h += '</div><div class="clear"></div></div>';
     app.innerHTML = h;
@@ -681,7 +691,7 @@
     var canUpload = typeof FormData !== 'undefined' && typeof File !== 'undefined';
 
     app.innerHTML =
-      '<div class="chat-head"><a class="back" href="#/g/' + gid + '">&#8249;</a><span id="ctitle">' + esc(title) + '</span></div>' +
+      '<div class="chat-head"><a class="back" href="#/g/' + gid + '">&#8249;</a><a class="topic" href="#/search/' + gid + '/' + cid + '">&#128269;</a><span id="ctitle">' + esc(title) + '</span></div>' +
       '<div id="banner" class="banner hide"></div>' +
       '<div class="msgs" id="msgs"><div class="empty">Loading messages\u2026</div></div>' +
       '<div class="composer" id="composer"><div id="cbar" class="cbar hide"></div><div class="crow">' +
@@ -887,13 +897,42 @@
   }
 
   function mediaHtml(o) {
+    var full = proxied(o.link || o.url);
     if (S.images === 'off') return '<a href="' + esc(o.link || o.url) + '" target="_blank">' + esc(o.label || 'Image') + '</a>';
     var d = fit(o.w, o.h, maxImg());
     var src = proxied(sizedUrl(o.url, d, o.type));
+    var gif = o.type === 'image/gif' || isGifUrl(o.url) || isGifUrl(o.link);
     if (S.images === 'tap') {
-      return '<span class="imgph" data-act="loadimg" data-src="' + esc(src) + '" data-w="' + (d ? d.w : '') + '" data-h="' + (d ? d.h : '') + '" data-cls="' + esc(o.cls || '') + '">Tap to load image</span>';
+      return '<span class="imgph" data-act="loadimg" data-src="' + esc(src) + '" data-full="' + esc(full) + '" data-w="' + (d ? d.w : '') + '" data-h="' + (d ? d.h : '') + '" data-cls="' + esc(o.cls || '') + '">Tap to load ' + (gif ? 'GIF' : 'image') + '</span>';
     }
-    return '<a href="' + esc(proxied(o.link || o.url)) + '" target="_blank"><img' + (o.cls ? ' class="' + o.cls + '"' : '') + ' src="' + esc(src) + '"' + (d ? ' width="' + d.w + '" height="' + d.h + '"' : '') + ' alt=""></a>';
+    return '<a class="zoom" href="' + esc(full) + '" data-act="viewimg" data-full="' + esc(full) + '"><img' + (o.cls ? ' class="' + o.cls + '"' : '') + ' src="' + esc(src) + '"' + (d ? ' width="' + d.w + '" height="' + d.h + '"' : '') + ' alt=""></a>';
+  }
+
+  // Full-screen viewer: loads the original file, so GIFs animate at full quality.
+  function closeLightbox() { var d = $('lightbox'); if (d && d.parentNode) d.parentNode.removeChild(d); }
+  function openLightbox(url) {
+    closeLightbox();
+    var d = document.createElement('div');
+    d.id = 'lightbox'; d.className = 'lightbox';
+    d.setAttribute('data-act', 'closelb');
+    d.innerHTML = '<div class="lb-top"><a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">Open original</a><span class="lb-x">&times;</span></div><img class="lb-img" src="' + esc(url) + '" alt="">';
+    document.body.appendChild(d);
+  }
+
+  // Bare image/GIF links that Discord didn't unfurl (and that aren't already shown as an embed) are shown inline.
+  function linkMediaHtml(m) {
+    if (!m.content || S.images === 'off') return '';
+    var re = /https:\/\/[^\s<>()]+?\.(?:gif|apng|webp)(?:\?[^\s<>()]*)?(?=[\s)]|$)/gi, out = '', n = 0, x, seen = {}, known = {};
+    (m.embeds || []).forEach(function (e) {
+      [e.url, e.thumbnail && e.thumbnail.url, e.thumbnail && e.thumbnail.proxy_url, e.image && e.image.url, e.image && e.image.proxy_url, e.video && e.video.url].forEach(function (u) { if (u) known[u] = 1; });
+    });
+    while ((x = re.exec(m.content)) && n < 3) {
+      var u = x[0];
+      if (seen[u] || known[u] || FAKE_URL_RE.test(u)) continue;
+      seen[u] = 1; n++;
+      out += '<div class="att">' + mediaHtml({ url: u, link: u, type: isGifUrl(u) ? 'image/gif' : 'image/webp' }) + '</div>';
+    }
+    return out;
   }
 
   var VIDEO_EXT = /\.(mp4|m4v|mov|webm|3gp)$/i, AUDIO_EXT = /\.(mp3|m4a|aac|ogg|oga|opus|wav|flac)$/i;
@@ -908,7 +947,10 @@
   function playerHtml(a, kind) {
     var cap = '<div class="pcap"><a href="' + esc(a.url) + '" target="_blank">' + esc(a.filename || kind) + '</a>' + (a.size ? ' <small>' + sizeLabel(a) + '</small>' : '') + '</div>';
     if (S.images === 'off') return '<div class="att">' + cap + '</div>';
-    var type = a.content_type ? ' type="' + esc(a.content_type) + '"' : '';
+    // Browsers skip a <source> whose type they don't list, and Chrome doesn't list video/quicktime even though it
+    // plays most .mov files (H.264). So leave the type off for QuickTime and let the browser sniff the file.
+    var isMov = /quicktime/i.test(a.content_type || '') || /\.mov$/i.test(a.filename || '');
+    var type = (a.content_type && !isMov) ? ' type="' + esc(a.content_type) + '"' : '';
     if (kind === 'video') {
       var d = fit(a.width, a.height, maxImg());
       return '<div class="att"><video class="vid" controls preload="none" playsinline webkit-playsinline' +
@@ -923,9 +965,9 @@
     var ct = a.content_type || '';
     if (ct.indexOf('video/') === 0 || (!ct && VIDEO_EXT.test(a.filename || ''))) return playerHtml(a, 'video');
     if (ct.indexOf('audio/') === 0 || (!ct && AUDIO_EXT.test(a.filename || ''))) return playerHtml(a, 'audio');
-    var isImg = (a.content_type && a.content_type.indexOf('image/') === 0) || (!a.content_type && a.width && a.height);
+    var isImg = (ct.indexOf('image/') === 0) || (!ct && ((a.width && a.height) || /\.(gif|png|jpe?g|webp|apng|bmp)$/i.test(a.filename || '')));
     if (isImg) {
-      return '<div class="att">' + mediaHtml({ url: a.proxy_url || a.url, link: a.url, w: a.width, h: a.height, type: a.content_type, label: a.filename }) + '</div>';
+      return '<div class="att">' + mediaHtml({ url: a.proxy_url || a.url, link: a.url, w: a.width, h: a.height, type: ct || (/\.gif$/i.test(a.filename || '') ? 'image/gif' : ''), label: a.filename }) + '</div>';
     }
     var kb = sizeLabel(a);
     return '<a class="file" href="' + esc(a.url) + '" target="_blank">' + esc(a.filename || 'file') + (kb ? '<small>' + kb + '</small>' : '') + '</a>';
@@ -933,6 +975,7 @@
 
   function embedHtml(e, ctx) {
     var im;
+    if (e.url && FAKE_URL_RE.test(e.url)) return '';
     if (e.type === 'gifv' && e.video && e.video.url && S.images !== 'off') {
       var th = e.thumbnail, vd = fit(e.video.width, e.video.height, maxImg());
       return '<div class="att"><video class="vid" controls loop muted preload="none" playsinline webkit-playsinline' +
@@ -1017,7 +1060,7 @@
     }
     (m.attachments || []).forEach(function (x) { h += attHtml(x); });
     (m.embeds || []).forEach(function (x) { h += embedHtml(x, ctx); });
-    h += stickersHtml(m) + reactionsHtml(m);
+    h += linkMediaHtml(m) + stickersHtml(m) + reactionsHtml(m);
     return h + '</div>';
   }
 
@@ -1051,7 +1094,7 @@
     if (c.edit) {
       if (!hasText) return toast('A message can\u2019t be empty.');
       c.sending = true;
-      api('PATCH', '/channels/' + c.cid + '/messages/' + c.edit.id, { content: text }, function (err) {
+      api('PATCH', '/channels/' + c.cid + '/messages/' + c.edit.id, { content: fakeNitroText(text, c) }, function (err) {
         c.sending = false;
         if (chat !== c) return;
         if (err) return toast(errText(err));
@@ -1062,7 +1105,7 @@
     }
     if (!hasText && !c.file) return;
 
-    var body = { content: text };
+    var body = { content: fakeNitroText(text, c) };
     if (c.reply) {
       body.message_reference = { message_id: c.reply.id, channel_id: c.cid, fail_if_not_exists: false };
       if (c.gid !== '@me') body.message_reference.guild_id = c.gid;
@@ -1202,14 +1245,34 @@
         if (hh) img.height = +hh;
         if (cls) img.className = cls;
         img.alt = '';
-        el.parentNode.replaceChild(img, el);
+        var full = el.getAttribute('data-full') || img.src;
+        var za = document.createElement('a');
+        za.className = 'zoom'; za.href = full;
+        za.setAttribute('data-act', 'viewimg'); za.setAttribute('data-full', full);
+        za.appendChild(img);
+        el.parentNode.replaceChild(za, el);
         break;
+      case 'viewimg': openLightbox(el.getAttribute('data-full')); break;
+      case 'closelb': closeLightbox(); break;
+      case 'searchmore': runSearch(false); break;
       case 'logout': logout(''); break;
       case 'emoji': togglePicker('compose'); break;
       case 'morereact': togglePicker('react', mid); break;
       case 'closepicker': closePicker(); break;
-      case 'pickertab': if (c && c.picker) { c.picker.tab = el.getAttribute('data-tab'); renderPicker(); } break;
+      case 'pickertab': if (c && c.picker) { c.picker.tab = el.getAttribute('data-tab'); c.picker.q = ''; renderPicker(); } break;
       case 'pickemoji': pickEmoji(decodeURIComponent(el.getAttribute('data-e'))); break;
+      case 'pickerkind':
+        if (c && c.picker) { c.lastKind = c.picker.kind = el.getAttribute('data-kind'); c.picker.tab = defaultTab(c, c.picker.kind); c.picker.q = ''; renderPicker(); }
+        break;
+      case 'picksticker': pickSticker(el.getAttribute('data-sid')); break;
+      case 'pickgif':
+        if (c && c.picker) {
+          var gfv = gifFavs.list[parseInt(el.getAttribute('data-i'), 10)];
+          if (gfv) { closePicker(); quickSend(c, gfv.src, null, null); }
+        }
+        break;
+      case 'moregifs': if (c && c.picker) { c.picker.gifShown += 12; fillGrid(); } break;
+      case 'retrygifs': gifFavs.loaded = false; gifFavs.error = null; fillGrid(); break;
       case 'tolatest':
         if (c) { c.detached = false; c.loaded = false; c.scrollNext = true; setBanner(''); fetchLatest(c); }
         break;
@@ -1217,6 +1280,21 @@
       case 'retry': if (retryFn) retryFn(); break;
     }
   }
+
+  // If the browser can't decode a video/audio file (e.g. HEVC .mov from an iPhone), say so and offer the file.
+  document.addEventListener('error', function (e) {
+    var t = e.target;
+    if (!t || !t.tagName) return;
+    var media = t.tagName === 'SOURCE' ? t.parentNode : ((t.tagName === 'VIDEO' || t.tagName === 'AUDIO') ? t : null);
+    if (!media || (media.tagName !== 'VIDEO' && media.tagName !== 'AUDIO') || media.getAttribute('data-failed')) return;
+    media.setAttribute('data-failed', '1');
+    var src = media.querySelector('source');
+    var url = (src && src.getAttribute('src')) || media.getAttribute('src') || '';
+    var note = document.createElement('div');
+    note.className = 'pcap warn';
+    note.innerHTML = 'This browser can\u2019t play this file (its format may be unsupported, such as HEVC video from an iPhone). <a href="' + esc(url) + '" target="_blank">Open or download it</a>';
+    if (media.parentNode) media.parentNode.insertBefore(note, media.nextSibling);
+  }, true);
 
   function onClick(e) {
     e = e || window.event;
@@ -1229,6 +1307,7 @@
     for (el = t; el && el !== document; el = el.parentNode) {
       var act = el.getAttribute && el.getAttribute('data-act');
       if (act) { if (e.preventDefault) e.preventDefault(); handleAct(act, el); return; }
+      if (el.tagName === 'A' && el.getAttribute('href')) return;
     }
     var inLink = false;
     for (el = t; el && el !== document; el = el.parentNode) {
@@ -1258,19 +1337,315 @@
 
   var CUSTOM_RE = /^<(a?):(\w+):(\d+)>$/;
 
-  function emojiCell(e) {
-    var m = CUSTOM_RE.exec(e);
-    var body = m
-      ? '<img class="emoji big" src="' + esc(proxied('https://cdn.discordapp.com/emojis/' + m[3] + '.png?size=48')) + '" alt=":' + esc(m[2]) + ':">'
-      : glyph(e);
-    return '<span class="em" data-act="pickemoji" data-e="' + esc(encodeURIComponent(e)) + '">' + body + '</span>';
+  function hasNitro() { return !!(me && me.premium_type > 0); }
+
+  function ensureCaches() {
+    cache.emojis = cache.emojis || {};
+    cache.emojiGuild = cache.emojiGuild || {};
+    cache.stickers = cache.stickers || {};
+    cache.stickerIndex = cache.stickerIndex || {};
+    cache.pend = cache.pend || {};
+  }
+
+  // Fetch each list once, even if several parts of the UI ask for it at the same time.
+  function loadList(key, path, onData, cb) {
+    ensureCaches();
+    var q = cache.pend[key];
+    if (q) { if (cb) q.push(cb); return; }
+    q = cache.pend[key] = cb ? [cb] : [];
+    api('GET', path, null, function (err, data) {
+      onData(err, data);
+      delete cache.pend[key];
+      q.forEach(function (f) { f(); });
+    });
+  }
+
+  // The server list normally comes from the home screen, but a chat opened directly (reload, link) skips that.
+  function ensureGuilds(cb) {
+    ensureCaches();
+    if (cache.guilds) { cb(); return; }
+    loadList('guilds', '/users/@me/guilds', function (err, data) { if (!err) cache.guilds = data || []; }, cb);
   }
 
   function fetchEmojis(gid, cb) {
-    api('GET', '/guilds/' + gid + '/emojis', null, function (err, data) {
-      cache.emojis[gid] = err ? [] : (data || []).filter(function (x) { return x.available !== false; });
-      cb();
+    ensureCaches();
+    if (cache.emojis[gid]) { if (cb) cb(); return; }
+    loadList('e' + gid, '/guilds/' + gid + '/emojis', function (err, data) {
+      var list = err ? [] : (data || []).filter(function (x) { return x.available !== false; });
+      cache.emojis[gid] = list;
+      list.forEach(function (x) { cache.emojiGuild[x.id] = gid; });
+    }, cb);
+  }
+
+  function fetchStickers(gid, cb) {
+    ensureCaches();
+    if (cache.stickers[gid]) { if (cb) cb(); return; }
+    loadList('s' + gid, '/guilds/' + gid + '/stickers', function (err, data) {
+      var list = err ? [] : (data || []).filter(function (x) { return x.available !== false; });
+      cache.stickers[gid] = list;
+      list.forEach(function (x) { cache.stickerIndex[x.id] = x; });
+    }, cb);
+  }
+
+  function fetchPacks(cb) {
+    ensureCaches();
+    if (cache.packs) { if (cb) cb(); return; }
+    loadList('packs', '/sticker-packs', function (err, data) {
+      var packs = (!err && data && (data.sticker_packs || data)) || [];
+      cache.packs = [];
+      packs.forEach(function (p) {
+        (p.stickers || []).forEach(function (x) { cache.stickerIndex[x.id] = x; });
+        cache.packs.push({ name: p.name, stickers: p.stickers || [] });
+      });
+    }, cb);
+  }
+
+  // Every server's emoji, a few requests at a time, for the "search all servers" tab.
+  function loadAllEmojis(cb) {
+    ensureCaches();
+    if (cache.loadAll) { cache.loadAll.cb = cb; return; }
+    var gs = (cache.guilds || []).filter(function (g) { return !cache.emojis[g.id]; });
+    var st = cache.loadAll = { n: 0, total: gs.length, done: !gs.length, cb: cb };
+    var idx = 0, active = 0;
+    function next() {
+      while (active < 3 && idx < gs.length) {
+        (function (g) {
+          active++; idx++;
+          fetchEmojis(g.id, function () {
+            active--; st.n++;
+            if (st.n >= st.total) st.done = true;
+            if (st.cb) st.cb();
+            next();
+          });
+        })(gs[idx]);
+      }
+    }
+    next();
+  }
+
+  /* ---- fakenitro ---- */
+
+  function emojiLink(id, name, anim) {
+    return 'https://cdn.discordapp.com/emojis/' + id + '.' + (anim ? 'gif' : 'webp') + '?size=48&quality=lossless&name=' + encodeURIComponent(name);
+  }
+  function stickerLink(st) {
+    return 'https://media.discordapp.net/stickers/' + st.id + '.' + (st.format_type === 4 ? 'gif' : 'png') + '?size=160&name=' + encodeURIComponent(st.name || 'sticker');
+  }
+  // Emoji from other servers are only real emoji for Nitro users. Everyone else gets them as image links,
+  // which Discord shows as pictures. Emoji from the current server (or any, with Nitro) stay normal.
+  function fakeNitroText(text, c) {
+    if (!text || hasNitro()) return text;
+    ensureCaches();
+    return text.replace(/<(a?):(\w+):(\d+)>/g, function (m, anim, name, id) {
+      if (c && c.gid !== '@me' && cache.emojiGuild[id] === c.gid) return m;
+      return emojiLink(id, name, !!anim) + ' ';
     });
+  }
+
+  /* ---- favorite GIFs (stored in your account's settings as a protobuf) ---- */
+
+  function b64ToBytes(b64) {
+    var bin = atob(String(b64 || '').replace(/-/g, '+').replace(/_/g, '/').replace(/[^A-Za-z0-9+\/=]/g, ''));
+    var out = [], i;
+    for (i = 0; i < bin.length; i++) out.push(bin.charCodeAt(i));
+    return out;
+  }
+  function pbVarint(b, i) {
+    var v = 0, mul = 1, byte;
+    do {
+      if (i >= b.length) throw new Error('eof');
+      byte = b[i++];
+      v += (byte & 0x7f) * mul;
+      mul *= 128;
+    } while (byte & 0x80);
+    return { v: v, i: i };
+  }
+  function pbFields(b, s0, e0) {
+    var out = [], i = s0, r, key, len, f, w;
+    while (i < e0) {
+      r = pbVarint(b, i); i = r.i; key = r.v;
+      f = Math.floor(key / 8); w = key % 8;
+      if (w === 0) { r = pbVarint(b, i); i = r.i; out.push({ f: f, w: 0, v: r.v }); }
+      else if (w === 2) {
+        r = pbVarint(b, i); i = r.i; len = r.v;
+        if (i + len > e0) throw new Error('len');
+        out.push({ f: f, w: 2, s: i, e: i + len }); i += len;
+      }
+      else if (w === 1) i += 8;
+      else if (w === 5) i += 4;
+      else throw new Error('wire');
+    }
+    return out;
+  }
+  function pbString(b, s0, e0) {
+    var str = '', i;
+    for (i = s0; i < e0; i++) str += String.fromCharCode(b[i]);
+    try { return decodeURIComponent(escape(str)); } catch (x) { return str; }
+  }
+  // FrecencyUserSettings.favorite_gifs (field 2) -> FavoriteGIFs.gifs (field 1, a map) -> FavoriteGIF {format, src, width, height, order}
+  function decodeFavGifs(b64) {
+    var b = b64ToBytes(b64), list = [];
+    pbFields(b, 0, b.length).forEach(function (top) {
+      if (top.f !== 2 || top.w !== 2) return;
+      pbFields(b, top.s, top.e).forEach(function (ent) {
+        if (ent.f !== 1 || ent.w !== 2) return;
+        pbFields(b, ent.s, ent.e).forEach(function (x) {
+          if (x.f !== 2 || x.w !== 2) return;
+          var g = { format: 0, src: '', width: 0, height: 0, order: 0 };
+          pbFields(b, x.s, x.e).forEach(function (y) {
+            if (y.f === 1 && y.w === 0) g.format = y.v;
+            else if (y.f === 2 && y.w === 2) g.src = pbString(b, y.s, y.e);
+            else if (y.f === 3 && y.w === 0) g.width = y.v;
+            else if (y.f === 4 && y.w === 0) g.height = y.v;
+            else if (y.f === 5 && y.w === 0) g.order = y.v;
+          });
+          if (g.src) list.push(g);
+        });
+      });
+    });
+    list.sort(function (p1, p2) { return p2.order - p1.order; });
+    return list;
+  }
+
+  function loadGifFavs(cb) {
+    gifFavs.cb = cb;
+    if (gifFavs.loading) return;
+    gifFavs.loading = true;
+    api('GET', '/users/@me/settings-proto/2', null, function (err, data) {
+      gifFavs.loading = false; gifFavs.loaded = true;
+      if (err) {
+        gifFavs.error = errText(err);
+      } else {
+        try { gifFavs.list = decodeFavGifs(data && data.settings); gifFavs.error = null; }
+        catch (e) { gifFavs.error = 'Couldn\u2019t read your favorites from Discord.'; }
+      }
+      if (gifFavs.cb) gifFavs.cb();
+    });
+  }
+
+  /* ---- picker UI ---- */
+
+  function emojiCell(e) {
+    var m = CUSTOM_RE.exec(e);
+    var body = m
+      ? '<img class="emoji big" src="' + esc(proxied('https://cdn.discordapp.com/emojis/' + m[3] + (m[1] ? '.gif' : '.png') + '?size=48')) + '" alt=":' + esc(m[2]) + ':">'
+      : glyph(e);
+    return '<span class="em" title="' + (m ? ':' + esc(m[2]) + ':' : '') + '" data-act="pickemoji" data-e="' + esc(encodeURIComponent(e)) + '">' + body + '</span>';
+  }
+  function emojiCode(x) { return '<' + (x.animated ? 'a' : '') + ':' + x.name + ':' + x.id + '>'; }
+
+  function stickerUrl(st, size) {
+    return proxied('https://media.discordapp.net/stickers/' + st.id + '.' + (st.format_type === 4 ? 'gif' : 'png') + '?size=' + (size || 96));
+  }
+  function stickerShown(st) { return st.format_type !== 3; }   // Lottie (animated vector) stickers can't be drawn here
+  function stickerCell(st) {
+    return '<span class="st" data-act="picksticker" data-sid="' + st.id + '"><img src="' + esc(stickerUrl(st, 96)) + '" alt="' + esc(st.name) + '" title="' + esc(st.name) + '"></span>';
+  }
+
+  function gifKind(src) {
+    if (/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(src)) return 'v';
+    if (/\.(gif|webp|png|jpe?g|apng)(\?|#|$)/i.test(src)) return 'i';
+    return 'x';
+  }
+  function gifTile(g, i) {
+    var url = String(g.src).replace(/^http:/, 'https:'), k = gifKind(url), inner;
+    if (k === 'x' && g.format === 1) k = 'i';
+    if (k === 'i') inner = '<img src="' + esc(url) + '" alt="GIF">';
+    else if (k === 'v') inner = '<video muted preload="metadata" playsinline webkit-playsinline src="' + esc(url) + '#t=0.1"></video>';
+    else inner = '<span class="gf-ph">GIF</span>';
+    return '<span class="gf" data-act="pickgif" data-i="' + i + '">' + inner + '</span>';
+  }
+
+  function guildTabList(c) {
+    var out = [], cur = null;
+    (cache.guilds || []).forEach(function (g) { if (g.id === c.gid) cur = g; });
+    if (cur) out.push(cur);
+    (cache.guilds || []).forEach(function (g) { if (g.id !== c.gid) out.push(g); });
+    return out;
+  }
+  function guildTabLabel(g) {
+    return g.icon
+      ? '<img class="gi" src="' + esc(guildIcon(g)) + '" alt="' + esc(g.name) + '" title="' + esc(g.name) + '">'
+      : '<span class="ga" title="' + esc(g.name) + '">' + esc(acronym(g.name).slice(0, 2)) + '</span>';
+  }
+
+  function pickerTabs(c, pk) {
+    var tabs = [];
+    if (pk.kind === 'emoji') {
+      if (recent.length) tabs.push(['recent', 'Recent']);
+      EMOJI_CATS.forEach(function (cat, i) { tabs.push([String(i), glyph(cat[0])]); });
+      tabs.push(['search', '&#128269;']);
+    }
+    if (pk.kind !== 'gif') guildTabList(c).forEach(function (g) { tabs.push(['g:' + g.id, guildTabLabel(g)]); });
+    if (pk.kind === 'sticker') tabs.push(['packs', 'Discord']);
+    return tabs;
+  }
+
+  function defaultTab(c, kind) {
+    if (kind === 'emoji') return recent.length ? 'recent' : '0';
+    if (kind === 'sticker') return c.gid !== '@me' ? 'g:' + c.gid : 'packs';
+    return 'favs';
+  }
+
+  function emojiGridHtml(c, pk, redraw) {
+    var tab = pk.tab, list, st, note = '';
+    if (tab === 'recent') list = recent;
+    else if (tab === 'search') {
+      loadAllEmojis(redraw);
+      st = cache.loadAll;
+      if (st && !st.done) note = '<div class="pk-note">Loading servers\u2026 ' + st.n + '/' + st.total + '</div>';
+      var q = String(pk.q || '').toLowerCase().replace(/^:|:$/g, '');
+      if (q.length < 2) return note + '<div class="pk-note">Type at least 2 letters to search emoji from every server you\u2019re in.</div>';
+      var all = [];
+      (cache.guilds || []).forEach(function (g) { (cache.emojis[g.id] || []).forEach(function (x) { all.push(x); }); });
+      list = all.filter(function (x) { return x.name.toLowerCase().indexOf(q) > -1; }).slice(0, 80).map(emojiCode);
+      if (!list.length) return note + '<div class="pk-note">No matches' + (st && !st.done ? ' yet' : '') + '.</div>';
+      return note + list.map(emojiCell).join('');
+    } else if (tab.indexOf('g:') === 0) {
+      var gid = tab.slice(2);
+      if (!cache.emojis[gid]) { fetchEmojis(gid, redraw); return '<div class="pk-note">Loading\u2026</div>'; }
+      list = cache.emojis[gid].map(emojiCode);
+      if (!list.length) return '<div class="pk-note">This server has no custom emoji.</div>';
+      if (!hasNitro() && pk.mode === 'compose' && gid !== c.gid) note = '<div class="pk-note small">From another server: sent as an image link.</div>';
+      return note + list.map(emojiCell).join('');
+    } else list = (EMOJI_CATS[parseInt(tab, 10)] || EMOJI_CATS[0])[2];
+    return list.map(emojiCell).join('');
+  }
+
+  function stickerGridHtml(c, pk, redraw) {
+    var tab = pk.tab, h = '';
+    if (tab === 'packs') {
+      if (!cache.packs) { fetchPacks(redraw); return '<div class="pk-note">Loading\u2026</div>'; }
+      cache.packs.forEach(function (p) {
+        var l = p.stickers.filter(stickerShown);
+        if (l.length) h += '<div class="pk-cat">' + esc(p.name) + '</div>' + l.map(stickerCell).join('');
+      });
+      return h || '<div class="pk-note">No sticker packs available.</div>';
+    }
+    var gid = tab.slice(2);
+    if (!cache.stickers[gid]) { fetchStickers(gid, redraw); return '<div class="pk-note">Loading\u2026</div>'; }
+    var list = cache.stickers[gid].filter(stickerShown);
+    if (!list.length) return '<div class="pk-note">No stickers in this server.</div>';
+    if (!hasNitro() && gid !== c.gid) h = '<div class="pk-note small">From another server: sent as an image link.</div>';
+    return h + list.map(stickerCell).join('');
+  }
+
+  function gifGridHtml(c, pk, redraw) {
+    if (!pingsAvailable()) return '<div class="pk-note">Favorite GIFs live in a user account. Bot tokens don\u2019t have any.</div>';
+    if (!gifFavs.loaded) { loadGifFavs(redraw); return '<div class="pk-note">Loading your favorite GIFs\u2026</div>'; }
+    if (gifFavs.error) return '<div class="pk-note">' + esc(gifFavs.error) + '</div><div class="gf-more"><button type="button" class="btn grey" data-act="retrygifs">Try again</button></div>';
+    if (!gifFavs.list.length) return '<div class="pk-note">No favorite GIFs found on your account. Star a GIF in Discord and it will show up here.</div>';
+    var n = Math.min(pk.gifShown, gifFavs.list.length), h = '', i;
+    for (i = 0; i < n; i++) h += gifTile(gifFavs.list[i], i);
+    if (n < gifFavs.list.length) h += '<div class="gf-more"><button type="button" class="btn grey" data-act="moregifs">Show more (' + (gifFavs.list.length - n) + ')</button></div>';
+    return h;
+  }
+
+  function fillGrid() {
+    var c = chat, pk = c && c.picker, g = $('pk_grid');
+    if (!pk || !g) return;
+    function redraw() { if (chat === c && c.picker === pk) fillGrid(); }
+    g.innerHTML = pk.kind === 'gif' ? gifGridHtml(c, pk, redraw) : (pk.kind === 'sticker' ? stickerGridHtml(c, pk, redraw) : emojiGridHtml(c, pk, redraw));
   }
 
   function closePicker() {
@@ -1283,39 +1658,43 @@
     var c = chat; if (!c) return;
     closeSheet();
     if (c.picker && mode === 'compose' && c.picker.mode === 'compose') return closePicker();
-    c.picker = { mode: mode, mid: mid || null, tab: recent.length ? 'recent' : '0' };
-    if (c.gid !== '@me' && !cache.emojis[c.gid]) {
-      fetchEmojis(c.gid, function () { if (chat === c && c.picker) renderPicker(); });
-    }
+    var kind = (mode === 'compose' && c.lastKind) || 'emoji';
+    c.picker = { mode: mode, mid: mid || null, kind: kind, tab: defaultTab(c, kind), q: '', gifShown: 12 };
     renderPicker();
+    if (!cache.guilds) ensureGuilds(function () { if (chat === c && c.picker) renderPicker(); });
   }
 
   function renderPicker() {
     var c = chat, pk = c && c.picker, comp = $('composer');
     if (!pk || !comp) return;
     var old = $('picker'); if (old && old.parentNode) old.parentNode.removeChild(old);
-    var custom = c.gid !== '@me' ? (cache.emojis[c.gid] || []) : [];
-    var tabs = [];
-    if (recent.length) tabs.push(['recent', 'Recent']);
-    EMOJI_CATS.forEach(function (cat, i) { tabs.push([String(i), cat[0]]); });
-    if (custom.length) tabs.push(['server', 'Server']);
-    var h = '<div class="pk-tabs">';
-    tabs.forEach(function (t) {
-      var label = (t[0] === 'recent' || t[0] === 'server') ? esc(t[1]) : glyph(t[1]);
-      h += '<span class="pk-tab' + (pk.tab === t[0] ? ' sel' : '') + '" data-act="pickertab" data-tab="' + t[0] + '">' + label + '</span>';
-    });
+    var h = '<div class="pk-head">';
+    if (pk.mode === 'react') h += '<span class="pk-title">Pick a reaction</span>';
+    else {
+      [['emoji', 'Emoji'], ['gif', 'GIFs'], ['sticker', 'Stickers']].forEach(function (k) {
+        h += '<span class="pk-seg' + (pk.kind === k[0] ? ' sel' : '') + '" data-act="pickerkind" data-kind="' + k[0] + '">' + k[1] + '</span>';
+      });
+    }
     h += '<span class="pk-close" data-act="closepicker">&times;</span></div>';
-    var list = [];
-    if (pk.tab === 'recent') list = recent;
-    else if (pk.tab === 'server') list = custom.map(function (x) { return '<' + (x.animated ? 'a' : '') + ':' + x.name + ':' + x.id + '>'; });
-    else list = (EMOJI_CATS[parseInt(pk.tab, 10)] || EMOJI_CATS[0])[2];
-    var ph = Math.max(120, Math.min(210, Math.round((window.innerHeight || 600) * 0.35)));
-    h += '<div class="pk-grid" style="height:' + ph + 'px">' + list.map(emojiCell).join('') + '</div>';
-    if (pk.mode === 'react') h = '<div class="pk-note">Pick a reaction</div>' + h;
-    if (S.emoji !== 'image' && pk.tab !== 'recent') h += '<div class="pk-note small">Seeing boxes? Settings &gt; Emoji style &gt; Images.</div>';
+    var tabs = pickerTabs(c, pk);
+    if (tabs.length) {
+      h += '<div class="pk-tabs">';
+      tabs.forEach(function (t) {
+        h += '<span class="pk-tab' + (pk.tab === t[0] ? ' sel' : '') + '" data-act="pickertab" data-tab="' + esc(t[0]) + '">' + t[1] + '</span>';
+      });
+      h += '</div>';
+    }
+    if (pk.kind === 'emoji' && pk.tab === 'search') {
+      h += '<div class="pk-search"><input class="field" id="pk_q" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" placeholder="Search emoji in all your servers"></div>';
+    }
+    var ph = Math.max(110, Math.min(190, Math.round((window.innerHeight || 600) * 0.32)));
+    h += '<div class="pk-grid" id="pk_grid" style="height:' + ph + 'px"></div>';
+    if (pk.kind === 'emoji' && S.emoji !== 'image' && pk.tab !== 'recent') h += '<div class="pk-note small">Seeing boxes? Settings &gt; Emoji style &gt; Images.</div>';
     var div = document.createElement('div');
     div.id = 'picker'; div.className = 'picker'; div.innerHTML = h;
     comp.insertBefore(div, comp.firstChild);
+    var q = $('pk_q'); if (q) q.value = pk.q || '';
+    fillGrid();
     adjustPad();
   }
 
@@ -1341,6 +1720,174 @@
     } else {
       insertAtCursor(e);
     }
+  }
+
+  // Sends straight away (GIFs and stickers don't wait for the Send button), keeping any reply that is pending.
+  function quickSend(c, content, extra, onError) {
+    if (!c || c.sending) return;
+    var body = extra || {};
+    if (content) body.content = content;
+    if (c.reply) {
+      body.message_reference = { message_id: c.reply.id, channel_id: c.cid, fail_if_not_exists: false };
+      if (c.gid !== '@me') body.message_reference.guild_id = c.gid;
+      body.allowed_mentions = { parse: ['users', 'roles', 'everyone'], replied_user: c.ping };
+    }
+    c.sending = true;
+    api('POST', '/channels/' + c.cid + '/messages', body, function (err, data) {
+      c.sending = false;
+      if (chat !== c) return;
+      if (err) { if (onError && onError(err)) return; return toast(errText(err)); }
+      c.reply = null; updateBar();
+      if (c.detached) { c.detached = false; c.loaded = false; c.scrollNext = true; setBanner(''); fetchLatest(c); return; }
+      if (data && !c.messages.some(function (m) { return m.id === data.id; })) c.messages.push(data);
+      c.scrollNext = true;
+      renderMessages(c, true);
+      markSeen(c);
+      schedule(c);
+    });
+  }
+
+  function pickSticker(sid) {
+    var c = chat; ensureCaches();
+    var st = cache.stickerIndex[sid];
+    if (!c || !st) return;
+    closePicker();
+    var real = !st.guild_id || st.guild_id === c.gid || hasNitro();
+    function fake() { quickSend(c, stickerLink(st), null, null); }
+    if (!real) return fake();
+    // Try a real sticker first; if Discord refuses (it needs Nitro or the sticker's own server), fall back to the image link.
+    quickSend(c, '', { sticker_ids: [st.id] }, function (err) {
+      if (err.status === 400 || err.status === 403) { fake(); return true; }
+      return false;
+    });
+  }
+
+  document.addEventListener('input', function (e) {
+    var t = (e || window.event).target || (e || window.event).srcElement;
+    if (t && t.id === 'pk_q' && chat && chat.picker) { chat.picker.q = t.value; fillGrid(); }
+  }, false);
+
+  /* ------------------------------------------------------------------ message search */
+
+  function hilite(text, q) {
+    var words = String(q || '').split(/\s+/).filter(function (w) { return w; }).slice(0, 5);
+    if (!words.length) return esc(text);
+    var re = new RegExp('(' + words.map(function (w) { return w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }).join('|') + ')', 'gi');
+    var parts = text.split(re), out = '', i;
+    for (i = 0; i < parts.length; i++) out += i % 2 ? '<mark>' + esc(parts[i]) + '</mark>' : esc(parts[i]);
+    return out;
+  }
+
+  function viewSearch(gid, cid) {
+    var ok = /^\d+$/;
+    if (!(gid === '@me' || ok.test(gid || ''))) { location.hash = '#/'; return; }
+    var chId = ok.test(cid || '') ? cid : null;
+    var token = ++gen;
+    if (!searchState || searchState.gid !== gid || searchState.cid !== chId) {
+      searchState = { gid: gid, cid: chId, q: '', scope: chId ? 'channel' : 'server', has: '', pinned: false, results: [], total: 0, offset: 0, loading: false, msg: '', done: false, searched: false };
+    }
+    renderSearch();
+    if (gid !== '@me' && !cache.channels[gid] && pingsAvailable()) {
+      api('GET', '/guilds/' + gid + '/channels', null, function (err, data) {
+        if (err) return;
+        cache.channels[gid] = data || [];
+        if (gen === token) renderSearchResults();
+      });
+    }
+  }
+
+  function renderSearch() {
+    var s = searchState;
+    var back = s.cid ? '#/c/' + s.gid + '/' + s.cid : '#/g/' + s.gid;
+    var h = '<div class="set-wrap"><div class="set-head"><a href="' + back + '">&#8249;</a> Search</div>';
+    if (!pingsAvailable()) {
+      app.innerHTML = h + '<div class="empty">Search needs a user account. Bot tokens can\u2019t search messages.</div></div>';
+      return;
+    }
+    if (s.gid === '@me' && !s.cid) {
+      app.innerHTML = h + '<div class="empty">Open a conversation first, then use its search button.</div></div>';
+      return;
+    }
+    h += '<form id="searchform"><input class="field" id="sq" type="text" autocomplete="off" autocapitalize="off" placeholder="Search messages" value="' + esc(s.q) + '">';
+    if (s.gid !== '@me' && s.cid) h += '<select class="field" id="sscope">' + optionsHtml([['channel', 'This channel'], ['server', 'Whole server']], s.scope) + '</select>';
+    h += '<select class="field" id="shas">' + optionsHtml([['', 'Any message'], ['link', 'Has a link'], ['image', 'Has an image'], ['video', 'Has a video'], ['sound', 'Has audio'], ['file', 'Has a file'], ['embed', 'Has an embed']], s.has) + '</select>';
+    h += '<label class="chk" style="display:block;margin:0 0 12px"><input type="checkbox" id="spin"' + (s.pinned ? ' checked' : '') + '> Pinned messages only</label>';
+    h += '<button class="btn block" type="submit">Search</button></form><div id="sresults"></div></div>';
+    app.innerHTML = h;
+    $('searchform').onsubmit = function () { runSearch(true); return false; };
+    renderSearchResults();
+  }
+
+  function runSearch(fresh, tries) {
+    var s = searchState; if (!s || s.loading) return;
+    if (fresh) {
+      s.q = trim($('sq').value);
+      var sc = $('sscope');
+      s.scope = sc ? sc.value : (s.cid ? 'channel' : 'server');
+      s.has = $('shas').value; s.pinned = $('spin').checked;
+      s.results = []; s.offset = 0; s.total = 0; s.searched = true; s.msg = ''; s.done = false;
+    }
+    if (!s.q && !s.has && !s.pinned) { s.msg = 'Type something to search for.'; s.searched = false; return renderSearchResults(); }
+    var path, qs = [];
+    if (s.gid === '@me') path = '/channels/' + s.cid + '/messages/search';
+    else { path = '/guilds/' + s.gid + '/messages/search'; if (s.scope === 'channel' && s.cid) qs.push('channel_id=' + s.cid); }
+    if (s.q) qs.push('content=' + encodeURIComponent(s.q));
+    if (s.has) qs.push('has=' + s.has);
+    if (s.pinned) qs.push('pinned=true');
+    qs.push('sort_by=timestamp', 'sort_order=desc');
+    if (s.offset) qs.push('offset=' + s.offset);
+    s.loading = true; s.msg = '';
+    renderSearchResults();
+    var token = gen;
+    api('GET', path + '?' + qs.join('&'), null, function (err, data) {
+      if (searchState !== s || gen !== token) return;
+      s.loading = false;
+      if (err) { s.msg = err.status === 403 ? 'You can\u2019t search here.' : errText(err); return renderSearchResults(); }
+      if (data && data.code === 110000) {   // 202: Discord is still building the search index
+        if ((tries || 0) >= 4) { s.msg = 'Discord hasn\u2019t finished indexing yet. Try again in a moment.'; return renderSearchResults(); }
+        s.loading = true; s.msg = 'Discord is indexing messages\u2026 retrying';
+        renderSearchResults();
+        setTimeout(function () {
+          if (searchState !== s || gen !== token) return;
+          s.loading = false; s.msg = '';
+          runSearch(false, (tries || 0) + 1);
+        }, Math.max(0.2, Math.min(8, data.retry_after || 2)) * 1000);
+        return;
+      }
+      var groups = (data && data.messages) || [];
+      groups.forEach(function (g) {
+        var hit = null, i;
+        for (i = 0; i < g.length; i++) if (g[i].hit) hit = g[i];
+        hit = hit || g[0];
+        if (hit) s.results.push(hit);
+      });
+      s.offset += groups.length;
+      s.total = (data && data.total_results) || 0;
+      s.done = !groups.length || s.offset >= s.total;
+      renderSearchResults();
+    });
+  }
+
+  function renderSearchResults() {
+    var box = $('sresults'), s = searchState;
+    if (!box || !s) return;
+    var h = '';
+    if (s.msg) h += '<div class="empty">' + esc(s.msg) + '</div>';
+    if (s.searched && !s.loading && !s.msg && !s.results.length) h += '<div class="empty">No messages found.</div>';
+    if (s.results.length) h += '<p class="help">' + s.total + ' result' + (s.total === 1 ? '' : 's') + '. Tap one to jump to it.</p>';
+    s.results.forEach(function (m) {
+      var meta = channelMeta(m.channel_id);
+      var where = meta ? ((meta.dm || meta.type === 1 || meta.type === 3) ? '@' : '#') + meta.name : (s.gid === '@me' ? 'this chat' : 'a channel');
+      var body = plainText(m).slice(0, 300) || '(attachment)';
+      h += '<a class="ping-item" href="#/c/' + s.gid + '/' + m.channel_id + '/' + m.id + '">' +
+        '<img class="av" src="' + esc(avatarUrl(m.author || {}, 64)) + '" alt="" width="36" height="36">' +
+        '<div class="pi-top"><b>' + esc(userName(m.author)) + '</b> in <b>' + esc(where) + '</b>' + (m.pinned ? ' \u00B7 pinned' : '') +
+        ' <span class="time">' + fmtStamp(parseTs(m.timestamp)) + '</span></div>' +
+        '<div class="pi-body">' + hilite(body, s.q) + '</div></a>';
+    });
+    if (s.loading && !s.msg) h += '<div class="empty">Searching\u2026</div>';
+    if (!s.loading && !s.done && s.results.length) h += '<button type="button" class="btn grey block" data-act="searchmore">Load more</button>';
+    box.innerHTML = h;
   }
 
   /* ------------------------------------------------------------------ settings */
